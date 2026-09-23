@@ -56,7 +56,7 @@ each step's expected wall-clock before it starts.
 
 ## Memory: what a step needs, and how this run was validated
 
-**Peak RSS per step** (measured, this machine): N0 7 MiB, **T1 8.82 GiB**, F1 3.05 GiB, F2
+**Peak RSS per step** (measured, this machine): N0 7 MiB, **T1 8.61 GiB**, F1 3.05 GiB, F2
 4.97 GiB, T3 4.03 GiB, **T4 6.37 GiB**, T5 46 MiB, T6 3.38 GiB, report 7 MiB. T1 is the
 largest: at `simple-20` (`rho=omega=2^15`) it keeps two live `Database`+`PublicMatrix`+`Hint`
 sets at once (the pristine `base` and the server's own mutable `cloned`, ~4.3 GiB each) — an
