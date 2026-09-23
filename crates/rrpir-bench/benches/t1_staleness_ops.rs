@@ -46,30 +46,34 @@
 //! is a fair repeated measurement, not `reps` copies of the same call
 //! (unlike, say, `t1_lwe_ops`'s `answer_ns`, which reuses one fixed query).
 //!
-//! `rewind_full_ns`/`rewind_restricted_ns` each run on a fresh, pre-built
-//! copy of the current answer per repetition (both mutate in place).
-//! `patch_ns` (the patch half of `Client::move_pin_by_patch`: `H <- H +
-//! A*F`, `rrpir_lwe::patch_hint`) is timed directly on a pool of cloned
-//! `Hint`s sharing the one canonical `PublicMatrix`, with this grid
-//! point's whole accumulated `F` (`Staleness::to_cell_deltas`) built once,
-//! outside the timer -- **never** a pool of full `Client`s, each of which
-//! would expand and own an *independent* `rho*n` matrix (`frodo-18`:
-//! about 1.6 GB apiece; `warmup+reps` simultaneous copies does not fit a
-//! 16 GiB machine and silently corrupts the measurement with swap I/O --
-//! an earlier version of this bench did exactly that, caught by comparing
-//! this column against `service_patch_ns_per_cell`, which already used
-//! the shared-matrix pattern and was unaffected). A one-off, untimed
-//! self-check per grid point confirms a real `Client::move_pin_by_patch`
-//! call lands on the same hint, bit for bit, as this extracted
-//! computation. `service_patch_ns` and `repair_ns` are measured against
-//! *this grid
-//! point's own batch* only (not the accumulated total), mirroring how a
-//! real always-on hint service or a queued prepared pair is kept in step
-//! batch by batch, never left with a backlog; each still runs on
-//! pre-cloned, per-repetition copies of the hint/prepared pair from just
-//! before this batch, so the *canonical* running hint/queue this bench
-//! itself tracks (for the next grid point) is advanced exactly once,
-//! untimed, alongside the timed pool.
+//! `rewind_full_ns`/`rewind_restricted_ns` each run on a fresh copy of the
+//! current answer, cloned immediately before each timed call
+//! (`rrpir_bench::measure::measure_batched`; both `rewind` calls mutate
+//! their answer in place). `patch_ns` (the patch half of
+//! `Client::move_pin_by_patch`: `H <- H + A*F`, `rrpir_lwe::patch_hint`) is
+//! timed the same way: a fresh `Hint` clone sharing the one canonical
+//! `PublicMatrix`, with this grid point's whole accumulated `F`
+//! (`Staleness::to_cell_deltas`) built once, outside the timer --
+//! **never** a pool of `warmup+reps` full `Client`s or `Hint`s held
+//! simultaneously. Two distinct paper-scale runs in this crate's history
+//! were corrupted by exactly that: a pool of full `Client`s (each owning
+//! an *independent* `rho*n` matrix -- `frodo-18`: ~1.6 GB apiece) did not
+//! fit in memory, caught by comparing this column against
+//! `service_patch_ns_per_cell`; fixing that to a pool of `Hint` clones
+//! still did not fit at `simple-20` scale (~167 MB apiece, ~2 GB for a
+//! `warmup+reps`-sized pool, on top of the two full databases this bench
+//! already keeps live), caught by `vm.swapusage` growing during that run.
+//! `measure_batched` -- never a pool, for any input above a few KB -- is
+//! the fix for both. A one-off, untimed self-check per grid point confirms
+//! a real `Client::move_pin_by_patch` call lands on the same hint, bit for
+//! bit, as this extracted computation. `service_patch_ns` and
+//! `repair_ns` are measured against *this grid point's own batch* only
+//! (not the accumulated total), mirroring how a real always-on hint
+//! service or a queued prepared pair is kept in step batch by batch, never
+//! left with a backlog; each still times a fresh, per-call copy of the
+//! hint/prepared pair from just before this batch, so the *canonical*
+//! running hint/queue this bench itself tracks (for the next grid point)
+//! is advanced exactly once, untimed, outside the timed calls.
 //!
 //! `rewind_server_ns` is not measured separately from `rewind_full_ns`:
 //! `Server::answer_rewound` runs the identical `rewind` call after an
@@ -100,23 +104,28 @@
 //!
 //! # Peak memory
 //!
-//! Dominated by this run's own single `PublicMatrix` (`rho*n*4` bytes,
-//! shared by every pooled `Hint`/prepared pair/self-check `Client`) plus
-//! one `Database` (`rho*omega*4` bytes) -- `frodo-18` is the largest at
-//! about 1.6 GB for the matrix; every other paper config is well under
-//! 200 MB. See `REPRODUCIBILITY.md` for the measured peak per config.
+//! Two live `Database`+`PublicMatrix`+`Hint` sets at once (`base`, kept for
+//! the whole run, and one `cloned` per spread, the server's own mutable
+//! copy) dominate: `rho*omega*4` bytes per database, `rho*n*4` per matrix.
+//! `simple-20` is the largest (`rho=omega=2^15`: ~4 GiB per database, ~167
+//! MB per matrix, twice over); `frodo-18` has the largest single matrix
+//! (`rho=2^18`: ~1.6 GB, transient, only during the once-per-grid-point
+//! self-check) but a far smaller database (`omega=1024`). Every pooled
+//! measurement now costs only one extra input at a time
+//! (`measure_batched`), not `warmup+reps` of them. See
+//! `REPRODUCIBILITY.md` for the measured peak per config.
 
 use clap::Parser;
 use rrpir_bench::cli::CommonArgs;
 use rrpir_bench::configs::{PaperConfig, SchemeKind, by_name};
 use rrpir_bench::csv::CsvSink;
 use rrpir_bench::env::RunMeta;
-use rrpir_bench::measure::{Stats, measure};
+use rrpir_bench::measure::{Stats, measure, measure_batched};
 use rrpir_bench::staleness_build::{GrowingStaleness, Spread, full_record_batch, k_cells_batch};
 use rrpir_bench::workload::{random_records, seeded_rng};
 use rrpir_lwe::{
-    Answer, CellDelta, Database, Frodo, Hint, LweScheme, PreparedQuery, Setup, Simple, patch_hint,
-    prepare, query, random_seed, recover, repair_prepared, setup_parallel,
+    CellDelta, Database, Frodo, Hint, LweScheme, Setup, Simple, patch_hint, prepare, query,
+    random_seed, recover, repair_prepared, setup_parallel,
 };
 use rrpir_uipir::{
     Client, Server, Staleness, TranscriptBounds, decode, encode, entry_bits, replay, rewind,
@@ -478,35 +487,46 @@ fn run<S: LweScheme>(
             last_c = c;
 
             // -- service_patch_ns_per_cell: this batch's own deltas only,
-            // measured on fresh copies of the hint just before this batch;
-            // the canonical service_hint then advances exactly once.
+            // measured on a fresh copy of the hint (from just before this
+            // batch) built immediately before each timed call
+            // (`measure_batched`) -- never a pool of `warmup+reps` copies
+            // held simultaneously: at `simple-20` scale one `Hint` clone is
+            // ~167 MB, and this crate's history includes a paper-scale run
+            // where pools exactly like that (this one and `patch_stats`'s,
+            // below) did not fit in memory and corrupted both measurements
+            // with swap I/O. The canonical `service_hint` then advances
+            // exactly once, untimed.
             let deltas: &[CellDelta] = trans.entries();
             let hint_before = service_hint.clone();
             patch_hint(&base.params, &base.matrix, &mut service_hint, deltas)?;
-            let mut service_pool: Vec<Hint> = (0..total).map(|_| hint_before.clone()).collect();
-            let service_patch_stats = measure(warmup, reps, || {
-                let mut h = service_pool.pop().expect("pool sized to warmup+reps");
-                patch_hint(
-                    black_box(&base.params),
-                    black_box(&base.matrix),
-                    &mut h,
-                    black_box(deltas),
-                )
-                .expect("patch_hint on our own deltas cannot fail");
-                black_box(h)
-            });
+            let service_patch_stats = measure_batched(
+                warmup,
+                reps,
+                || hint_before.clone(),
+                |mut h| {
+                    patch_hint(
+                        black_box(&base.params),
+                        black_box(&base.matrix),
+                        &mut h,
+                        black_box(deltas),
+                    )
+                    .expect("patch_hint on our own deltas cannot fail");
+                    black_box(h)
+                },
+            );
             let service_patch_ns_per_cell = service_patch_stats.median_ns / deltas.len() as f64;
 
             // -- repair_ns_per_cell_per_pair: same batch's deltas, a fresh
-            // prepared pair per repetition.
-            let mut prepared_pool: Vec<PreparedQuery> = (0..total)
-                .map(|_| prepare::<S, _>(&base.params, &base.matrix, &base.hint, &mut rng))
-                .collect();
-            let repair_stats = measure(warmup, reps, || {
-                let mut p = prepared_pool.pop().expect("pool sized to warmup+reps");
-                repair_prepared::<S>(black_box(&base.params), &mut p, black_box(deltas));
-                black_box(p)
-            });
+            // prepared pair built immediately before each timed call.
+            let repair_stats = measure_batched(
+                warmup,
+                reps,
+                || prepare::<S, _>(&base.params, &base.matrix, &base.hint, &mut rng),
+                |mut p| {
+                    repair_prepared::<S>(black_box(&base.params), &mut p, black_box(deltas));
+                    black_box(p)
+                },
+            );
             let repair_ns_per_cell_per_pair = repair_stats.median_ns / deltas.len() as f64;
 
             growth_transcripts.push(trans);
@@ -523,36 +543,46 @@ fn run<S: LweScheme>(
                 query::<S, _>(&base.params, &base.matrix, index, &mut rng)?;
             let ans_current = server.answer(&query_obj)?;
 
-            let mut pool_full: Vec<Answer> =
-                (0..total).map(|_| ans_current.answer.clone()).collect();
-            let rewind_full_stats = measure(warmup, reps, || {
-                let mut ans = pool_full.pop().expect("pool sized to warmup+reps");
-                let ops = rewind(
-                    &layout,
-                    query_obj.as_slice(),
-                    black_box(&staleness),
-                    ans.as_mut_slice(),
-                )
-                .expect("rewind at a self-checked config cannot fail");
-                black_box((ans, ops))
-            });
+            // Each timed call gets its own fresh copy of `ans_current`,
+            // built immediately before it (`measure_batched`), since
+            // `rewind`/`rewind_restricted` mutate in place -- never a pool
+            // of `warmup+reps` copies (this column's `Answer` is small at
+            // every paper config, but the pattern is kept uniform with the
+            // Hint pools above, which are not).
+            let rewind_full_stats = measure_batched(
+                warmup,
+                reps,
+                || ans_current.answer.clone(),
+                |mut ans| {
+                    let ops = rewind(
+                        &layout,
+                        query_obj.as_slice(),
+                        black_box(&staleness),
+                        ans.as_mut_slice(),
+                    )
+                    .expect("rewind at a self-checked config cannot fail");
+                    black_box((ans, ops))
+                },
+            );
 
-            let mut pool_restricted: Vec<Answer> =
-                (0..total).map(|_| ans_current.answer.clone()).collect();
             let mut restricted_ops = 0usize;
-            let rewind_restricted_stats = measure(warmup, reps, || {
-                let mut ans = pool_restricted.pop().expect("pool sized to warmup+reps");
-                let ops = rewind_restricted(
-                    &layout,
-                    query_obj.as_slice(),
-                    black_box(&staleness),
-                    ans.as_mut_slice(),
-                    index,
-                )
-                .expect("rewind_restricted at a self-checked config cannot fail");
-                restricted_ops = ops;
-                black_box((ans, ops))
-            });
+            let rewind_restricted_stats = measure_batched(
+                warmup,
+                reps,
+                || ans_current.answer.clone(),
+                |mut ans| {
+                    let ops = rewind_restricted(
+                        &layout,
+                        query_obj.as_slice(),
+                        black_box(&staleness),
+                        ans.as_mut_slice(),
+                        index,
+                    )
+                    .expect("rewind_restricted at a self-checked config cannot fail");
+                    restricted_ops = ops;
+                    black_box((ans, ops))
+                },
+            );
 
             let mut ans_at_pin = ans_current.answer.clone();
             rewind_restricted(
@@ -573,36 +603,40 @@ fn run<S: LweScheme>(
             });
 
             // -- patch_ns_per_cell: the patch half of Client::move_pin_by_patch
-            // (H <- H + A*F, rrpir_lwe::patch_hint) timed directly, on a pool
-            // of cloned Hints sharing ONE PublicMatrix -- never a pool of full
-            // Clients. A pool of `total` Clients each built via `new_parallel`
-            // would each expand and own an *independent* rho*n matrix
-            // (frodo-18: ~1.6 GB apiece; `total` = warmup+reps simultaneous
-            // copies does not fit a 16 GiB machine and silently corrupts this
-            // measurement with swap I/O -- exactly what this comment now
-            // documents, found by comparing this column against
-            // service_patch_ns_per_cell above, which already used the
-            // shared-matrix/cloned-Hint pattern for the server's own patch
-            // and was unaffected). `patch_deltas` (this grid point's whole
-            // accumulated F, sorted) is built once, outside the timer, from
-            // the same `staleness` this grid point's Rewind/Replay
-            // measurements above already computed -- exactly the value
-            // `Client::move_pin_by_patch` itself would compute via
-            // `Staleness::to_cell_deltas`.
+            // (H <- H + A*F, rrpir_lwe::patch_hint) timed directly, on a fresh
+            // Hint clone sharing ONE PublicMatrix, built immediately before
+            // each timed call (`measure_batched`) -- never a pool of `total`
+            // full Clients (each would expand and own an *independent*
+            // rho*n matrix: frodo-18, ~1.6 GB apiece) NOR a pool of `total`
+            // Hint clones held simultaneously (simple-20: ~167 MB apiece,
+            // ~2 GB for a `warmup+reps`-sized pool) -- this crate's history
+            // includes a paper-scale run corrupted by each of those in turn,
+            // the first found by comparing this column against
+            // `service_patch_ns_per_cell` (which already used a shared
+            // matrix), the second by `vm.swapusage` growing during a
+            // `simple-20` run even after the first fix. `patch_deltas`
+            // (this grid point's whole accumulated F, sorted) is built once,
+            // outside the timer, from the same `staleness` this grid
+            // point's Rewind/Replay measurements above already computed --
+            // exactly the value `Client::move_pin_by_patch` itself would
+            // compute via `Staleness::to_cell_deltas`.
             let patch_deltas = staleness.to_cell_deltas();
             let patch_hint_before = base.hint.clone();
-            let mut patch_pool: Vec<Hint> = (0..total).map(|_| patch_hint_before.clone()).collect();
-            let patch_stats = measure(warmup, reps, || {
-                let mut h = patch_pool.pop().expect("pool sized to warmup+reps");
-                patch_hint(
-                    black_box(&base.params),
-                    black_box(&base.matrix),
-                    &mut h,
-                    black_box(&patch_deltas),
-                )
-                .expect("patch_hint on our own deltas cannot fail");
-                black_box(h)
-            });
+            let patch_stats = measure_batched(
+                warmup,
+                reps,
+                || patch_hint_before.clone(),
+                |mut h| {
+                    patch_hint(
+                        black_box(&base.params),
+                        black_box(&base.matrix),
+                        &mut h,
+                        black_box(&patch_deltas),
+                    )
+                    .expect("patch_hint on our own deltas cannot fail");
+                    black_box(h)
+                },
+            );
             let patch_ops = n * patch_deltas.len();
             debug_assert_eq!(patch_ops, n * c);
 

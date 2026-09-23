@@ -13,8 +13,7 @@
 //! `rrpir_bench::throughput` for exactly what each counts and why they
 //! differ), `Recover`, and their precomputed-query counterparts
 //! `prepare`/`query_prepared`/`recover_prepared`. `Rewind`, `Replay`, and the
-//! hint patch are the other half of Table 1 (`t1_staleness_ops`, not yet
-//! implemented).
+//! hint patch are the other half of Table 1 (`t1_staleness_ops`).
 //!
 //! Each run resolves one paper config (`--config`) to `(LweConfig, Layout)`
 //! and dispatches to that config's own scheme (`Frodo` or `Simple`),
@@ -41,14 +40,13 @@ use rrpir_bench::cli::CommonArgs;
 use rrpir_bench::configs::{PaperConfig, SchemeKind, by_name};
 use rrpir_bench::csv::CsvSink;
 use rrpir_bench::env::RunMeta;
-use rrpir_bench::measure::{Stats, measure};
+use rrpir_bench::measure::{Stats, measure, measure_batched};
 use rrpir_bench::throughput;
 use rrpir_bench::workload::{random_records, seeded_rng};
 use rrpir_lwe::{
-    Answer, Database, Frodo, LweScheme, PreparedState, Simple, answer, prepare, query,
-    query_prepared, random_seed, recover, recover_prepared, setup, size,
+    Database, Frodo, LweScheme, Simple, answer, prepare, query, query_prepared, random_seed,
+    recover, recover_prepared, setup, size,
 };
-use std::collections::VecDeque;
 use std::hint::black_box;
 
 #[derive(Parser)]
@@ -192,17 +190,23 @@ fn run<S: LweScheme>(
     });
 
     // QueryPrepared: O(1) per the docs, so its input (a PreparedQuery) must
-    // already exist -- `prepare` runs (untimed) once per repetition ahead of
-    // time, isolating just the bind-to-index step inside the timed closure.
-    let total = (warmup + reps) as usize;
-    let mut pool: VecDeque<_> = (0..total)
-        .map(|_| prepare::<S, _>(&bundle.params, &bundle.matrix, &bundle.hint, &mut rng))
-        .collect();
-    let query_prepared_stats = measure(warmup, reps, || {
-        let prepared = pool.pop_front().expect("pool sized to warmup+reps");
-        query_prepared::<S>(&bundle.params, black_box(prepared), index)
-            .expect("query_prepared at a self-checked config cannot fail")
-    });
+    // already exist -- `prepare` runs (untimed) immediately before each
+    // timed call (`measure_batched`), isolating just the bind-to-index step
+    // inside the timed closure. Never a pre-built pool of `warmup+reps`
+    // PreparedQuerys held simultaneously: at `frodo-18` scale each one's
+    // `error`/`b0` vectors are `rho`-sized (~1 MB apiece), and this crate's
+    // history includes a paper-scale run where a pool exactly like that,
+    // elsewhere in this bench family, did not fit in memory and corrupted
+    // its own measurement with swap I/O.
+    let query_prepared_stats = measure_batched(
+        warmup,
+        reps,
+        || prepare::<S, _>(&bundle.params, &bundle.matrix, &bundle.hint, &mut rng),
+        |prepared| {
+            query_prepared::<S>(&bundle.params, black_box(prepared), index)
+                .expect("query_prepared at a self-checked config cannot fail")
+        },
+    );
 
     // Answer: the same query object is reused (building it is data setup,
     // not the timed operation); + GB/s in two framings (rrpir_bench::throughput
@@ -230,23 +234,26 @@ fn run<S: LweScheme>(
         .expect("recover at a self-checked config cannot fail")
     });
 
-    // RecoverPrepared: needs matching (PreparedState, Answer) pairs, built
-    // (untimed) ahead of time, one per repetition.
-    let mut pool2: VecDeque<(PreparedState, Answer)> = (0..total)
-        .map(|_| {
+    // RecoverPrepared: needs a matching (PreparedState, Answer) pair, built
+    // (untimed) immediately before each timed call -- never a pre-built
+    // pool of `warmup+reps` pairs (same reasoning as `query_prepared_stats`
+    // above).
+    let recover_prepared_stats = measure_batched(
+        warmup,
+        reps,
+        || {
             let prepared = prepare::<S, _>(&bundle.params, &bundle.matrix, &bundle.hint, &mut rng);
             let (q, st) = query_prepared::<S>(&bundle.params, prepared, index)
                 .expect("query_prepared at a self-checked config cannot fail");
             let ans = answer(&bundle.db, &q).expect("answer at a self-checked config cannot fail");
             (st, ans)
-        })
-        .collect();
-    let recover_prepared_stats = measure(warmup, reps, || {
-        let (st, ans) = pool2.pop_front().expect("pool sized to warmup+reps");
-        let (st, ans) = black_box((st, ans));
-        recover_prepared::<S>(&bundle.params, &st, &ans)
-            .expect("recover_prepared at a self-checked config cannot fail")
-    });
+        },
+        |(st, ans)| {
+            let (st, ans) = black_box((st, ans));
+            recover_prepared::<S>(&bundle.params, &st, &ans)
+                .expect("recover_prepared at a self-checked config cannot fail")
+        },
+    );
 
     let meta = RunMeta::from_env();
     let mut sink = CsvSink::open("t1_lwe_ops", HEADER)?;
