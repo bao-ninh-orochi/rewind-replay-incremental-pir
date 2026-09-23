@@ -297,7 +297,7 @@ mod tests {
     /// The paper's §4.4 illustrative shape at the deployed SimplePIR `n`:
     /// 1 GiB store, 1 KiB records, `n=1275` ⇒ `pb=8`, `w=1024`, `ℓ=32`,
     /// `ρ=ω=2^15` (verified against a from-scratch computation before
-    /// writing this test — see `S1-lwe.impl.md`).
+    /// writing this test).
     #[test]
     fn simple_20_gives_pb_8() {
         let (config, layout) =
@@ -317,8 +317,8 @@ mod tests {
     }
 
     /// The `docs/parameters.md` paper-configs table, computed (never
-    /// hand-typed — master plan §11 risk "a constant is quoted at the
-    /// wrong `n`") from `index_pir_params` for `pb`/`w`/`ℓ`/`ρ`/`ω`, and
+    /// hand-typed, to avoid quoting a constant at the wrong `n`) from
+    /// `index_pir_params` for `pb`/`w`/`ℓ`/`ρ`/`ω`, and
     /// from the same fixed-width `len()·4` formula `crate::size` uses for
     /// byte sizes, applied to `(rows, cols, lwe_dim)` directly rather than
     /// by materializing paper-scale vectors. Run with `--nocapture` to

@@ -99,7 +99,7 @@ assert_eq!(
 
 ## Status
 
-Implemented (S5), over `Segmented2aryScheme`/`Segmented3aryScheme`/
+Implemented, over `Segmented2aryScheme`/`Segmented3aryScheme`/
 `Segmented4aryScheme` and both LWE backends. See `docs/keyword.md` for
 Theorem 7.1's two failure terms and the κ split, the relocation invariant,
 rebuilds, and the `eth_getBalance` geometry (`f = 64`, a 112-bit value —

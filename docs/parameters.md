@@ -26,17 +26,18 @@ index-PIR read has exactly one failure source (decoding), so `κ` is not
 split with anything else here. `index_pir_params` passes `kappa` straight
 through to `max_plaintext_bits` unchanged (no `+1`).
 
-A future keyword layer (S5, `rrpir-keyword`) built on a filter (e.g. a
-segmented cuckoo filter) would instead have *two* failure sources sharing
-one `κ`-bit target: this index-decode term, and the filter's own
-fingerprint-collision term. Splitting the budget in half there
-(`κ+1` for the index term, i.e. `δ_cell ≤ 2^-(κ+1)/cells_decoded`, leaving
-the other half of the budget for the filter) is exactly why
-`max_plaintext_bits`/`meets_budget` take `log2_delta` as a plain argument
-rather than hardcoding `κ` or `κ+1`: each layer supplies its own budget
-share through that argument (and its own row/cell-count geometry through
-the `Geometry` closure), and this crate's own `index_pir_params` is simply
-the caller that supplies the full, unsplit `κ`.
+The keyword layer (`rrpir-keyword`) built on a filter (a segmented cuckoo
+filter) instead has *two* failure sources sharing one `κ`-bit target: this
+index-decode term, and the filter's own fingerprint-collision term.
+Splitting the budget in half there (`κ+1` for the index term, i.e.
+`δ_cell ≤ 2^-(κ+1)/cells_decoded`, leaving the other half of the budget for
+the filter) is exactly why `max_plaintext_bits`/`meets_budget` take
+`log2_delta` as a plain argument rather than hardcoding `κ` or `κ+1`: each
+layer supplies its own budget share through that argument (and its own
+row/cell-count geometry through the `Geometry` closure), and this crate's
+own `index_pir_params` is simply the caller that supplies the full,
+unsplit `κ` for an index-only deployment. See `docs/keyword.md` for the
+keyword layer's own budget split and its tests.
 
 `max_plaintext_bits` (`noise.rs`) returns the largest `pb ∈ [1,16]` meeting
 this at a given `(rows, cells_decoded)`, re-evaluating the geometry at each
@@ -96,13 +97,12 @@ regenerate.
 | `simple-18` | 2^18 | 1 KiB | 1275 | 9 | 911 | 17 | 15421 | 15487 | ≈75.32 MiB | 60.24 KiB | 60.50 KiB |
 | `simple-20` (paper §4.4 example) | 2^20 | 1 KiB | 1275 | 8 | 1024 | 32 | 2^15 | 2^15 | ≈159.4 MiB | 128 KiB | 128 KiB |
 
-`simple-20`'s hint (159.4 MiB) matches master plan §6/N0's deployed-`n`
-recomputation exactly.
+`simple-20`'s hint (159.4 MiB) matches `docs/paper-numbers.md`'s (N0)
+deployed-`n` recomputation exactly.
 
 `simple-20`'s shape is the paper's own illustrative example (§4.4, quoted
 at the historical `n=2^10`; the row above is the *deployed* `n=1275`
-recomputation — master plan §11 risk "a constant is quoted at the wrong
-`n`": hint size scales with `n`, but `ρ`, `ω`, and `pb` here are
+recomputation — hint size scales with `n`, but `ρ`, `ω`, and `pb` here are
 `n`-independent, since neither the tail bound nor the reshape depends on
 `n`). `docs/paper-numbers.md` (N0) carries the full illustrative-vs-deployed
 comparison including the non-triviality threshold and `c_×`.

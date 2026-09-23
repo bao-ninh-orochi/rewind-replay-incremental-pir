@@ -82,5 +82,5 @@ far a deployment can grow, not a bug (`docs/math.md`).
 
 ## Status
 
-Implemented (S3), on top of `rrpir-uipir` (S2). Out of scope here: version
-archives and as-of queries over an IIPIR (`rrpir-timetravel`'s S4b follow-up).
+Implemented, on top of `rrpir-uipir`. Out of scope here: version
+archives and as-of queries over an IIPIR (`rrpir-timetravel`).

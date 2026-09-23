@@ -136,7 +136,7 @@ impl VersionArchive {
 
     /// The retained transcripts' total wire size ([`rrpir_uipir::encode`]),
     /// in bytes — what a newly joining client's download costs (paper
-    /// §6, Definition 3.4's efficiency clause: "the client's storage ...
+    /// §6, Definition 3.6's efficiency clause: "the client's storage ...
     /// is at most the archive").
     pub fn encoded_bytes(&self) -> u64 {
         self.transcripts

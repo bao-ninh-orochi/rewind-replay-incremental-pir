@@ -202,7 +202,7 @@ fn theorem_6_1_as_of_correct_across_a_moved_pin() {
     }
 }
 
-/// The deployed-`n` gate (S4's rules): the same correctness claim, once
+/// The deployed-`n` gate: the same correctness claim, once
 /// at `n = 1566` (Frodo), not just at toy dimensions.
 #[test]
 fn theorem_6_1_as_of_correct_for_every_version_deployed_n() {

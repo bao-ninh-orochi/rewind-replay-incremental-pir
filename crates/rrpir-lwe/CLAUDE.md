@@ -4,7 +4,7 @@ Purpose: the base LWE index-PIR layer both backends share — FrodoPIR
 (ternary `s, e`) and SimplePIR (uniform `s`, discrete Gaussian `e`) as one
 engine generic over `S: LweScheme`, per the paper's Fig. 3 (§4.1).
 
-Status: implemented (S1).
+Status: implemented.
 
 ## File map
 

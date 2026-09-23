@@ -64,7 +64,7 @@ fn measure_noise_margin<S: LweScheme>(rows: u32, pb: u32, seed: [u8; 32]) -> f64
     max_ratio
 }
 
-/// The four master-plan §6 paper configs, at `κ=40`: `index_pir_params`'s
+/// The four paper configs (`docs/parameters.md`), at `κ=40`: `index_pir_params`'s
 /// selected `pb` keeps the measured noise strictly inside `Δ/2` — with
 /// margin to spare, since the analytic bound is a worst case (uniform
 /// max-magnitude cells) that real, non-adversarial data will rarely hit.

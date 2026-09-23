@@ -74,8 +74,13 @@ let mut rng = rand::rng();
 let pending = tt.inner_mut().query(2, &mut rng).unwrap();
 let answer = server.answer(pending.query()).unwrap();
 
-// ...finishes at any retained version, from that one answer: the value
-// before the update (version 0) or after it (version 1).
+// ...finishes at the current version, exactly like an ordinary query...
+let current = tt.finish_current(&pending, &answer).unwrap();
+assert_eq!(current, vec![55, 66]);
+
+// ...or at any other retained version, from that same one answer: the
+// value before the update (version 0) or after it (version 1, the same
+// record `finish_current` just returned).
 let before = tt.finish_as_of(&pending, &answer, 0).unwrap();
 let after = tt.finish_as_of(&pending, &answer, 1).unwrap();
 assert_eq!(before, vec![50, 60]);
@@ -93,7 +98,7 @@ assert_eq!(after, vec![55, 66]);
 
 ## Status
 
-Implemented (S4 + S4b), against both `IndexReader`s this repo has:
+Implemented, against both `IndexReader`s this repo has:
 `rrpir-uipir::Client<S>` (§4) and `rrpir-iipir::IncClient<S>` (§5 —
 `⊥` decoding at every version, a resize or an append-rows growth inside
 the retention window; see `tests/over_iipir.rs`). Nothing here is

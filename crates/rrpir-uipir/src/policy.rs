@@ -20,7 +20,7 @@
 //! *restricted* rewind count a particular query paid (which depends on
 //! `i`, §4.5). [`crate::Client::public_staleness`] is the only producer.
 //!
-//! Five policies, matching the master plan's table exactly (no others):
+//! Exactly five policies, no others:
 //! [`Never`] (fixed pin, a baseline with no maintenance cost at all);
 //! [`BreakEven`], the rule of §8.2; [`EveryBatch`] (patch after every
 //! batch — prior work's own policy,

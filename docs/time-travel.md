@@ -131,7 +131,7 @@ still holds (test: `direct_inner_apply_is_reported_not_panicking`).
 
 > The construction of §4 (or the incremental one of §5 over it), with the
 > full version archive and the as-of query of Fig. 5, is a time-travel
-> index PIR (Definition 3.4): as-of correctness, index and version
+> index PIR (Definition 3.6): as-of correctness, index and version
 > privacy, and efficiency equal to a query at `cur`, for every retained
 > `t`.
 

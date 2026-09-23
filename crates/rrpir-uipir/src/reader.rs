@@ -15,7 +15,7 @@
 //!
 //! # Design / architecture
 //!
-//! `type Record` lets the IIPIR (S3) implement the same trait with
+//! `type Record` lets the IIPIR (`rrpir-iipir`) implement the same trait with
 //! `Record = Option<Vec<u32>>` (a slot may be `⊥`) while this crate's
 //! `Client<S>` uses `Record = Vec<u32>` and a no-op `decode`. `type
 //! Pending` is left abstract so `rrpir-timetravel` never needs to name
@@ -30,7 +30,7 @@
 //! # Related files
 //!
 //! - [`crate::client::Client`] — this crate's only implementor.
-//! - `rrpir-iipir` (S3) — the other implementor (`IncClient`, not part
+//! - `rrpir-iipir` — the other implementor (`IncClient`, not part
 //!   of this crate).
 
 use crate::error::UipirError;

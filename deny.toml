@@ -51,7 +51,8 @@ allow = ["Apache-2.0"]
 unknown-registry = "deny"
 unknown-git       = "deny"
 # The one git dependency this workspace takes: segmented-cuckoo, pinned to a
-# specific commit of orochi-network/IKPIR (master plan D7).
+# specific commit of orochi-network/IKPIR (the same commit NOTICE's
+# PORTED-FROM headers cite).
 allow-git = ["https://github.com/orochi-network/IKPIR"]
 
 [advisories]

@@ -51,7 +51,7 @@ pub trait LweScheme: Copy + Default + Send + Sync + core::fmt::Debug + 'static {
     const NAME: &'static str;
 
     /// The scheme's default 128-bit-security LWE dimension `n` (ADPS16
-    /// core-SVP estimate, master plan §5 / `docs/parameters.md`).
+    /// core-SVP estimate; see `docs/parameters.md`).
     const DEFAULT_LWE_DIM: u32;
 
     /// `ℓ`, records packed per row, for `N̂` records of `w` cells.
@@ -81,7 +81,7 @@ pub struct Frodo;
 
 impl LweScheme for Frodo {
     const NAME: &'static str = "frodo";
-    /// 128-bit security, ADPS16 core-SVP (master plan §5).
+    /// 128-bit security, ADPS16 core-SVP (`docs/parameters.md`).
     const DEFAULT_LWE_DIM: u32 = 1566;
 
     fn records_per_row(_num_records: u32, _record_cells: u32) -> u32 {
@@ -117,7 +117,7 @@ impl Simple {
 
 impl LweScheme for Simple {
     const NAME: &'static str = "simple";
-    /// 128-bit security, ADPS16 core-SVP (master plan §5).
+    /// 128-bit security, ADPS16 core-SVP (`docs/parameters.md`).
     const DEFAULT_LWE_DIM: u32 = 1275;
 
     fn records_per_row(num_records: u32, record_cells: u32) -> u32 {
