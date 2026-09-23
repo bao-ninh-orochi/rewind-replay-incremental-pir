@@ -20,7 +20,7 @@
 //! One `(Pending, ServerAnswer)` pair, drawn once per window at version
 //! `k`, is reused for every `finish_as_of`/`finish_current`/`history` call
 //! across *both* `tt_a` and `tt_b`: Query and Answer depend on neither the
-//! pin nor the target version (Definition 3.4's efficiency clause; the
+//! pin nor the target version (Definition 3.6's efficiency clause; the
 //! `history` footnote's "one query yields the whole retained history"),
 //! and this is what makes the `server_answer_ns`/`query_bytes`/
 //! `answer_bytes` columns genuinely constant across every row of a config,
@@ -147,7 +147,7 @@ fn stats_fields(s: &Stats) -> [String; 5] {
     ]
 }
 
-/// Columns measured once per config, `t`-independent by Def. 3.4's
+/// Columns measured once per config, `t`-independent by Def. 3.6's
 /// efficiency clause, and copied into every row.
 struct ConfigConstants {
     server_answer: Stats,

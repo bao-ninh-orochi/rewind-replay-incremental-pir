@@ -64,7 +64,7 @@ turn the paper's asymptotic claims into measurements; see
 rewind-replay-incremental-pir/
   Cargo.toml Cargo.lock rust-toolchain.toml (1.98.1) rustfmt.toml deny.toml
   LICENSE (Apache-2.0)  NOTICE  README.md  CLAUDE.md  CONTRIBUTING.md  SECURITY.md
-  .gitignore  .github/workflows/ci.yml
+  REPRODUCIBILITY.md  .gitignore  .github/workflows/ci.yml
   crates/
     rrpir-lwe          §4.1    base LWE schemes: Setup/Query/Answer/Recover, the
                                 entry-level hint patch, noise-budget selection
@@ -88,7 +88,7 @@ rewind-replay-incremental-pir/
     bench-machine.md       the machine the dev-scale benchmark numbers were run on
   scripts/    lib.sh smoke.sh bench.sh n0-constants.sh t1-costs.sh f1-epoch.sh
               f2-staleness.sh t3-timetravel.sh t4-incremental.sh t5-pin-policy.sh
-              machine-info.sh
+              t6-eth.sh report.sh reproduce-all.sh machine-info.sh
   results/    (git-ignored benchmark output)
 ```
 
@@ -252,6 +252,13 @@ minutes, for a fast end-to-end sanity check that is not itself a
 correctness test. Every number the paper needs, its stable ID, and the
 script that produces it are listed in
 [`docs/paper-numbers.md`](docs/paper-numbers.md).
+`scripts/reproduce-all.sh` runs every ID's script at paper scale, then
+`scripts/report.sh` turns every resulting CSV into
+`results/report/{summary.md,tables.tex}`; see
+[`REPRODUCIBILITY.md`](REPRODUCIBILITY.md) for the exact command, CSV, and
+columns behind each ID, the measured wall-clock of the one full run this
+repository's history records, and what is scaled down from the deployment
+(T6's store) and why.
 
 ## License
 
