@@ -1,112 +1,161 @@
 //! The `eth_getBalance` workload (paper §9): a trace-driven per-block op
-//! generator over synthetic accounts, and the balance/checksum value
-//! codec its values use.
+//! generator over synthetic accounts, and the balance/checksum value codec
+//! its values use.
 //!
 //! # Purpose
 //!
-//! [`mainnet_959`] loads the committed per-block insert/update/delete
-//! counts measured from the author's CANS 2026 deployment (`d`=2 KV-SCF,
-//! 959 consecutive mainnet blocks — provenance in
-//! `data/eth_getbalance_blocks.csv`'s header); [`WorkloadGenerator`] turns
-//! each block's counts into an actual [`crate::KeywordOp`] sequence over
-//! synthetic addresses and balances (master plan D8: real counts,
-//! synthetic content). Composing the two reproduces the deployment's
-//! *shape* (how much changes per block) without reproducing any real
-//! account data.
+//! This crate carries no trace data of its own. [`parse_block_counts`]
+//! reads the `inserts`/`updates`/`deletes` columns, by name, from a
+//! mainnet trace CSV a caller supplies — e.g. the canonical
+//! `crates/rrpir-bench/data/cans2026-mainnet-window.csv` (per-block
+//! mutation counts measured from the author's CANS 2026 deployment's own
+//! 959-block mainnet window; see that file's own `PROVENANCE.md`) — and
+//! [`WorkloadGenerator`] turns each block's counts into an actual
+//! [`crate::KeywordOp`] sequence over synthetic addresses and balances.
+//! Composing the two reproduces a deployment's *shape* (how much changes
+//! per block) without this crate reproducing any real account data, or
+//! duplicating whichever trace file a caller chooses to load.
 //!
 //! # Related files
 //!
-//! - `examples/eth_getbalance.rs` — a small end-to-end run over a handful
-//!   of trace blocks.
-//! - `data/eth_getbalance_blocks.csv` — the committed trace.
+//! - `examples/eth_getbalance.rs` — a small end-to-end run over a short
+//!   inline sample of counts.
 
 pub mod generator;
 pub mod value;
 
+use crate::error::KeywordError;
 pub use generator::{BlockCounts, WorkloadGenerator};
 pub use value::{MAX_BALANCE, VALUE_BYTES, decode_value, encode_value};
 
-/// The trace committed alongside this crate (see the file's own header
-/// comment for full provenance): `block,inserts,updates,deletes`, 959
-/// mainnet blocks.
-const TRACE_CSV: &str = include_str!("../../data/eth_getbalance_blocks.csv");
-
-/// One trace block: its (informational) mainnet block number and the
-/// insert/update/delete counts measured for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TraceBlock {
-    /// The mainnet block number this row was measured at (informational
-    /// only — nothing in this crate depends on its value).
-    pub block: u64,
-    /// The counts to replay for this block.
-    pub counts: BlockCounts,
-}
-
-/// Parse the committed 959-block trace (`data/eth_getbalance_blocks.csv`).
+/// Parse a mainnet trace CSV into one [`BlockCounts`] per data row, reading
+/// only the `inserts`/`updates`/`deletes` columns by name — so it accepts
+/// either the minimal `block,inserts,updates,deletes` shape or a richer
+/// one such as the canonical `block,inserts,updates,deletes,noop_deletes,
+/// credits,touched_cells,delta_bytes` header (e.g.
+/// `crates/rrpir-bench/data/cans2026-mainnet-window.csv`), in any column
+/// order; every other column is ignored.
 ///
-/// The file is a compile-time asset this crate ships and tests, not
-/// caller input, so a malformed row indicates a bug in the committed data
-/// itself rather than something a caller could trigger — hence the
-/// `expect`s below (ONR-005 is about untrusted *runtime* input; this data
-/// is fixed at compile time and covered by
-/// `trace_loads_expected_row_count`).
-pub fn mainnet_959() -> Vec<TraceBlock> {
-    TRACE_CSV
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .skip(1) // the "block,inserts,updates,deletes" header row
-        .map(|line| {
-            let mut fields = line.split(',');
-            let mut next = |what: &'static str| -> u64 {
-                fields
-                    .next()
-                    .unwrap_or_else(|| panic!("trace row missing field {what}: {line:?}"))
-                    .trim()
-                    .parse()
-                    .unwrap_or_else(|e| panic!("trace row field {what} is not a number: {e}"))
-            };
-            let block = next("block");
-            let inserts = next("inserts");
-            let updates = next("updates");
-            let deletes = next("deletes");
-            TraceBlock {
-                block,
-                counts: BlockCounts {
-                    inserts: inserts as u32,
-                    updates: updates as u32,
-                    deletes: deletes as u32,
-                },
-            }
+/// This crate carries no trace data of its own — callers load whichever
+/// file they need (this workspace's canonical copy, or any other) and pass
+/// its contents here.
+///
+/// # Errors
+///
+/// [`KeywordError::TraceParseError`] if `csv` has no header row, the
+/// header is missing an `inserts`/`updates`/`deletes` column, or a data
+/// row is missing a needed field or holds a non-numeric value in one —
+/// this is real caller input (ONR-005), never a compile-time asset.
+pub fn parse_block_counts(csv: &str) -> Result<Vec<BlockCounts>, KeywordError> {
+    let mut lines = csv.lines().filter(|line| !line.trim().is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| KeywordError::TraceParseError("empty input, no header row".to_string()))?;
+    let columns: Vec<&str> = header.split(',').map(str::trim).collect();
+    let column_index = |name: &str| -> Result<usize, KeywordError> {
+        columns.iter().position(|&c| c == name).ok_or_else(|| {
+            KeywordError::TraceParseError(format!("header is missing column {name:?}"))
         })
-        .collect()
+    };
+    let inserts_col = column_index("inserts")?;
+    let updates_col = column_index("updates")?;
+    let deletes_col = column_index("deletes")?;
+    let needed = inserts_col.max(updates_col).max(deletes_col);
+
+    let mut out = Vec::new();
+    for (row_number, line) in lines.enumerate() {
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.len() <= needed {
+            return Err(KeywordError::TraceParseError(format!(
+                "row {row_number}: expected at least {} columns, got {}",
+                needed + 1,
+                fields.len()
+            )));
+        }
+        let field = |col: usize| -> Result<u32, KeywordError> {
+            fields[col].trim().parse().map_err(|_| {
+                KeywordError::TraceParseError(format!(
+                    "row {row_number}: {:?} is not a number",
+                    fields[col]
+                ))
+            })
+        };
+        out.push(BlockCounts {
+            inserts: field(inserts_col)?,
+            updates: field(updates_col)?,
+            deletes: field(deletes_col)?,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The canonical trace's own header shape: extra columns
+    /// (`noop_deletes`, `credits`, `touched_cells`, `delta_bytes`, and
+    /// `block` itself) are all present and simply ignored.
     #[test]
-    fn trace_loads_expected_row_count() {
-        let rows = mainnet_959();
-        assert_eq!(rows.len(), 959);
-        // Spot-check the first row against the source CSV (see the data
-        // file's header for provenance).
-        assert_eq!(rows[0].block, 25_893_198);
+    fn parse_block_counts_reads_the_canonical_header_shape() {
+        let csv = "block,inserts,updates,deletes,noop_deletes,credits,touched_cells,delta_bytes\n\
+                   25893198,6,145,3,0,16,1273,3811\n\
+                   25893199,32,408,4,0,16,4078,12114\n";
+        let counts = parse_block_counts(csv).unwrap();
         assert_eq!(
-            rows[0].counts,
-            BlockCounts {
-                inserts: 6,
-                updates: 145,
-                deletes: 3
-            }
+            counts,
+            vec![
+                BlockCounts {
+                    inserts: 6,
+                    updates: 145,
+                    deletes: 3
+                },
+                BlockCounts {
+                    inserts: 32,
+                    updates: 408,
+                    deletes: 4
+                },
+            ]
         );
     }
 
     #[test]
-    fn trace_block_numbers_are_strictly_increasing() {
-        let rows = mainnet_959();
-        for pair in rows.windows(2) {
-            assert!(pair[1].block > pair[0].block);
-        }
+    fn parse_block_counts_reads_any_column_order() {
+        let csv = "deletes,block,updates,inserts\n3,1,2,1\n";
+        let counts = parse_block_counts(csv).unwrap();
+        assert_eq!(
+            counts,
+            vec![BlockCounts {
+                inserts: 1,
+                updates: 2,
+                deletes: 3
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_block_counts_rejects_a_missing_column() {
+        let err = parse_block_counts("block,inserts,updates\n1,2,3\n").unwrap_err();
+        assert!(matches!(err, KeywordError::TraceParseError(_)));
+    }
+
+    #[test]
+    fn parse_block_counts_rejects_a_short_row() {
+        let err = parse_block_counts("block,inserts,updates,deletes\n1,2,3\n").unwrap_err();
+        assert!(matches!(err, KeywordError::TraceParseError(_)));
+    }
+
+    #[test]
+    fn parse_block_counts_rejects_a_non_numeric_value() {
+        let err = parse_block_counts("inserts,updates,deletes\nx,2,3\n").unwrap_err();
+        assert!(matches!(err, KeywordError::TraceParseError(_)));
+    }
+
+    #[test]
+    fn parse_block_counts_rejects_empty_input() {
+        assert!(matches!(
+            parse_block_counts(""),
+            Err(KeywordError::TraceParseError(_))
+        ));
     }
 }

@@ -96,6 +96,13 @@ pub enum KeywordError {
         /// Length actually supplied.
         got: usize,
     },
+    /// [`crate::workload::parse_block_counts`]: the supplied trace text is
+    /// malformed — empty, missing an `inserts`/`updates`/`deletes` column
+    /// in its header, or a row missing a needed field or holding a
+    /// non-numeric value in one. This crate carries no trace data of its
+    /// own, so the text is always something a caller loaded and passed in
+    /// — a real trust boundary (ONR-005), never a compile-time asset.
+    TraceParseError(String),
     /// [`crate::workload::value::encode_value`]: a balance does not fit in
     /// the workload's 96-bit field.
     BalanceOutOfRange {
@@ -180,6 +187,7 @@ impl fmt::Display for KeywordError {
                 f,
                 "expected {expected} segments (this deployment's arity), got {got}"
             ),
+            Self::TraceParseError(reason) => write!(f, "malformed trace input: {reason}"),
             Self::BalanceOutOfRange { max } => {
                 write!(f, "balance exceeds the workload's 96-bit field (max {max})")
             }
@@ -220,6 +228,7 @@ mod tests {
                 expected: 2,
                 got: 3,
             },
+            KeywordError::TraceParseError("empty input".to_string()),
             KeywordError::BalanceOutOfRange {
                 max: (1u128 << 96) - 1,
             },

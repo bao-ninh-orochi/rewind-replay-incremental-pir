@@ -35,10 +35,8 @@ src/
   workload/
     value.rs      balance (96 bits) || checksum (16 bits) = 112-bit codec
     generator.rs  WorkloadGenerator, BlockCounts
-    mod.rs        mainnet_959() trace loader
-  data/
-    eth_getbalance_blocks.csv  committed 959-block trace, provenance in
-                               its own header comment
+    mod.rs        parse_block_counts (reads a caller-supplied trace CSV by
+                  column name; this crate carries no trace data of its own)
 lib.rs       crate docs (= README.md via include_str!) + re-exports
 ```
 
@@ -155,10 +153,15 @@ lib.rs       crate docs (= README.md via include_str!) + re-exports
   a security mechanism; Theorem 7.1's guarantees come entirely from the
   fingerprint width `f = 64`. Its only job is making a corrupted value
   observably fail to decode.
-- `data/eth_getbalance_blocks.csv` carries only `(block, inserts, updates,
-  deletes)` counts from the CANS 2026 deployment's own measurement
-  campaign — no real addresses or balances. `WorkloadGenerator` mints
-  synthetic ones and clamps `updates`/`deletes` to the current live
-  population when a block's requested count exceeds it (documented, not
-  silent) — a small synthetic run starts from an empty universe, unlike
-  the real deployment's own ~204.7M pre-existing accounts.
+- **This crate ships no trace data of its own** — `parse_block_counts`
+  reads a caller-supplied CSV's `inserts`/`updates`/`deletes` columns by
+  name (so it accepts a minimal 4-column file or a richer one, e.g. the
+  workspace's own canonical `crates/rrpir-bench/data/cans2026-mainnet-window.csv`,
+  in any column order) rather than embedding a copy of that file here.
+  Never re-add a `data/` directory or an `include_str!`ed trace to this
+  crate — that duplicates the canonical copy and drifts from it.
+- `WorkloadGenerator` mints synthetic addresses/balances and clamps
+  `updates`/`deletes` to the current live population when a block's
+  requested count exceeds it (documented, not silent) — a small synthetic
+  run starts from an empty universe, unlike a real deployment's own
+  pre-existing accounts.

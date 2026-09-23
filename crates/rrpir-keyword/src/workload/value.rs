@@ -1,11 +1,12 @@
 //! The `eth_getBalance` value codec (paper §9): balance (96 bits) ‖
-//! checksum (16 bits) = 112 bits, matching the T6 geometry's `value_bits`.
+//! checksum (16 bits) = 112 bits, matching the deployment geometry's
+//! `value_bits` (`crate::config`).
 //!
 //! # Purpose
 //!
 //! The CANS 2026 deployment packs a 32-bit fingerprint plus a verified
 //! 32-bit key tag inside a 144-bit value; this crate takes the paper's
-//! simpler, equivalent route (S5 plan, scanner finding R1-B1): a wider
+//! simpler, equivalent route: a wider
 //! 64-bit fingerprint at the KV-SCF layer instead of an in-value key tag,
 //! so the value only needs to carry the payload itself. `checksum` here is
 //! **not** a security mechanism — Theorem 7.1's guarantees come entirely
@@ -17,7 +18,8 @@
 //! # Related files
 //!
 //! - [`crate::config`] — `value_bits = 112` is exactly `VALUE_BYTES * 8`,
-//!   part of the T6 geometry `KeywordConfig::validate`/`derive_pb` check.
+//!   part of the `eth_getBalance` geometry's `KeywordConfig::validate`/
+//!   `derive_pb` check.
 //! - [`super::generator`] — the sole in-crate producer/consumer of these
 //!   bytes, via the synthetic balances it generates.
 
@@ -28,7 +30,8 @@ pub const BALANCE_BYTES: usize = 12;
 /// Checksum width in bytes (16 bits).
 pub const CHECKSUM_BYTES: usize = 2;
 /// Total value width in bytes (112 bits) — matches
-/// [`crate::KeywordConfig::value_bits`] `/ 8` for the T6 geometry.
+/// [`crate::KeywordConfig::value_bits`] `/ 8` for the `eth_getBalance`
+/// geometry.
 pub const VALUE_BYTES: usize = BALANCE_BYTES + CHECKSUM_BYTES;
 
 /// The largest balance representable in the 96-bit field.
@@ -98,7 +101,7 @@ pub fn decode_value(bytes: &[u8]) -> Result<u128, KeywordError> {
 mod tests {
     use super::*;
 
-    /// `workload_value_codec_round_trip` (plan normative name).
+    /// Every representable balance round-trips through the codec.
     #[test]
     fn workload_value_codec_round_trip() {
         for balance in [0u128, 1, 12_345_678_900, MAX_BALANCE] {
@@ -116,8 +119,7 @@ mod tests {
         ));
     }
 
-    /// A corrupted checksum must decode as a failure, never as a balance
-    /// (plan normative wording, part of `workload_value_codec_round_trip`).
+    /// A corrupted checksum must decode as a failure, never as a balance.
     #[test]
     fn corrupted_checksum_never_decodes_as_a_balance() {
         let mut encoded = encode_value(42).unwrap();

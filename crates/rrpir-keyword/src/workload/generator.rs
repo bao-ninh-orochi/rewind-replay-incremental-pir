@@ -3,14 +3,14 @@
 //!
 //! # Purpose
 //!
-//! The trace committed in `data/eth_getbalance_blocks.csv` carries only
-//! *how many* inserts/updates/deletes the real deployment applied per
-//! block (master plan D8: synthetic keys and values, real per-block
-//! counts). `WorkloadGenerator` turns one [`BlockCounts`] into an actual
-//! `Vec<KeywordOp>`: it mints brand-new synthetic 20-byte addresses for
-//! inserts, and picks uniformly among its own currently-live addresses for
-//! updates/deletes, tracking exactly which addresses are live so every
-//! generated block is valid by construction (never generates an op
+//! A mainnet trace (parsed by [`super::parse_block_counts`]) carries only
+//! *how many* inserts/updates/deletes a real deployment applied per block
+//! — never real addresses or balances. `WorkloadGenerator` turns one
+//! [`BlockCounts`] into an actual `Vec<KeywordOp>`: it mints brand-new
+//! synthetic 20-byte addresses for inserts, and picks uniformly among its
+//! own currently-live addresses for updates/deletes, tracking exactly
+//! which addresses are live so every generated block is valid by
+//! construction (never generates an op
 //! [`crate::server::KeywordServer::apply_block`] would reject).
 //!
 //! # Design / architecture
@@ -31,7 +31,8 @@
 //! # Related files
 //!
 //! - [`super::value`] — the balance codec used for every generated value.
-//! - [`super::mainnet_959`] — the trace this generator is meant to replay.
+//! - [`super::parse_block_counts`] — parses the trace this generator is
+//!   meant to replay.
 
 use super::value::{MAX_BALANCE, encode_value};
 use crate::op::KeywordOp;
@@ -151,9 +152,8 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
-    /// `workload_block_counts_are_honoured` (plan normative name): with an
-    /// adequately large live population, every requested count is met
-    /// exactly.
+    /// With an adequately large live population, every requested count is
+    /// met exactly.
     #[test]
     fn workload_block_counts_are_honoured() {
         let mut rng = ChaCha20Rng::from_seed([7u8; 32]);

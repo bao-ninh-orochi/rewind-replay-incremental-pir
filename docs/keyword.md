@@ -138,10 +138,10 @@ total (one per segment), the same union bound the `dδ` term needs.
 tiny `f` is refused at both tested arities, `d=2` and `d=4`);
 `config::tests::present_key_term_never_exceeds_absent_key_term_within_capacity`
 (the domination argument, checked numerically over a spread of loads);
-`config::tests::t6_geometry_achieves_kappa_40` (the T6 geometry — `f=64`,
-a 112-bit value, `pb` selected `=8` ⇒ 22 cells/slot, matching the CANS
-deployment's own slot width — meets both `κ+1` budgets, hence the
-combined `κ=40`).
+`config::tests::t6_geometry_achieves_kappa_40` (the `eth_getBalance`
+geometry — `f=64`, a 112-bit value, `pb` selected `=8` ⇒ 22 cells/slot,
+matching the CANS deployment's own slot width — meets both `κ+1` budgets,
+hence the combined `κ=40`).
 
 ## Rebuilds
 
@@ -197,16 +197,24 @@ per-slot collision probability, and the same transcripts (an update
 rewrites the balance and checksum cells only; fingerprints never change on
 update).
 
-The workload's per-block insert/update/delete counts are replayed from
-the CANS deployment's own 959-block mainnet measurement window
-(`crates/rrpir-keyword/data/eth_getbalance_blocks.csv`, provenance in its
-header); addresses and balances are synthetic
+This crate carries no trace data of its own: it replays whichever
+per-block insert/update/delete counts a caller supplies, over synthetic
+addresses and balances
 ([`WorkloadGenerator`](../crates/rrpir-keyword/src/workload/generator.rs)).
+[`parse_block_counts`](../crates/rrpir-keyword/src/workload/mod.rs) reads
+those three columns, by name, from any trace CSV a caller loads — in
+particular this workspace's own canonical
+`crates/rrpir-bench/data/cans2026-mainnet-window.csv` (per-block mutation
+counts measured from the CANS 2026 deployment's 959-block mainnet
+measurement window; provenance in that file's own `PROVENANCE.md`) —
+without this crate duplicating that file or depending on `rrpir-bench`.
 
 **Tested by**: `workload::value::tests::workload_value_codec_round_trip`
 (balance ‖ checksum round-trips; a corrupted checksum or balance byte
 decodes as `ChecksumMismatch`, never as a — silently wrong — balance);
 `workload::generator::tests::workload_block_counts_are_honoured`;
-`workload::tests::trace_loads_expected_row_count`. `examples/eth_getbalance.rs`
-runs a small end-to-end deployment against the first several trace blocks
-and prints one address's whole historical balance from one query.
+`workload::tests::parse_block_counts_reads_the_canonical_header_shape`
+(an inline sample in the canonical file's own 8-column header shape).
+`examples/eth_getbalance.rs` runs a small end-to-end deployment against a
+short inline sample of the canonical trace's first few rows and prints one
+address's whole historical balance from one query.
