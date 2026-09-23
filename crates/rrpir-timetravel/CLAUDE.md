@@ -45,22 +45,37 @@ src/
 - **`index.latest() == inner.version()` always**, outside the one method
   that changes either (`TimeTravelClient::apply_transcript`). Both
   `TimeTravelClient::new` and `::join` establish this at construction, and
-  no other method touches `inner`'s version or the index's `latest`. This
-  is the invariant that lets `apply_transcript`'s second step
-  (`index.ingest`) `.expect()` rather than propagate an error — see that
-  method's doc comment for why the second call cannot fail once the
-  first (`inner.apply_transcript`) has already succeeded.
+  no *safe* path changes `inner`'s version or the index's `latest` any
+  other way. But `inner_mut()` is public, so a caller *can* break this
+  invariant by advancing `inner` directly (e.g. calling its own
+  `apply_transcript`); `apply_transcript` therefore checks
+  `index.latest() == inner.version()` itself, first, and returns
+  `TtError::Desynchronized` rather than assuming it (test:
+  `direct_inner_apply_is_reported_not_panicking`) — only *given* that
+  check has already passed does its second step (`index.ingest`)
+  `.expect()` rather than propagate an error; see that method's doc
+  comment. `inner_mut()`'s own doc comment lists which operations are
+  safe to run through it (queries, pin moves, resize/growth) and which
+  are not (transcripts — always go through
+  `TimeTravelClient::apply_transcript`).
 - **`ArchiveIndex::prune_before` never rebases a stored value, only drops
   points strictly before the new floor.** The single collapsed point left
   at `floor` keeps exactly the numeric value the last surviving point
   held, so any `suffix` computed entirely after the new floor is
   bit-for-bit unaffected by pruning (test:
   `prune_before_preserves_suffixes_after_the_new_floor`).
-- **Running sums cannot overflow for an honest transcript history** — see
-  `index.rs`'s module docs for the argument (`P(t)` telescopes exactly to
-  `D_t[κ] − D_base[κ]`, always in `(−p,p)`, however many versions or
-  oscillations separate `base` and `t`) — but every accumulation is still
-  `checked_*` with a typed `TtError::RunningSumOverflow`, because
+- **Running sums cannot leave `(−p,p)` for an honest transcript
+  history** — see `index.rs`'s module docs for the argument (`P(t)`
+  telescopes exactly to `D_t[κ] − D_base[κ]`, always in `(−p,p)`,
+  however many versions or oscillations separate `base` and `t`).
+  [`ArchiveIndex::ingest`] enforces exactly that bound — the same one
+  `rrpir_uipir::Staleness::apply` enforces on `F` — not merely `i32`
+  overflow: two individually canonical transcripts can still combine
+  into a running sum that leaves `(−p,p)` while staying well within
+  `i32` (test:
+  `ingest_rejects_a_running_sum_outside_the_plaintext_range_even_within_i32`).
+  Every accumulation is `checked_*` with a typed
+  `TtError::RunningSumOutOfRange`, because
   [`TimeTravelClient::join`] accepts an archive slice directly from the
   caller: untrusted input this crate did not itself produce (ONR-005).
 - **`join` validates independently of `inner`.** It builds
@@ -74,5 +89,14 @@ src/
   through it, `finish_current`/`history`) — never of `query`/`read_at_pin`,
   which run to completion before `t` is ever named (test:
   `query_independent_of_target_version`).
+- **`tests/theorem_6_1.rs`'s workload must stay non-vacuous.** It changes
+  every record on every round precisely so that most `(record, t)` pairs
+  checked have `D_t[i] != D_cur[i]` — a sign error in `combine` (`F[i] -
+  suffix(i,t)`) is invisible whenever the two happen to be equal, since
+  `suffix` is `0` exactly there. Each test asserts the "differs from
+  cur" fraction directly (`assert_non_vacuous`); do not weaken the
+  workload back to a sparse one without keeping that assertion honest —
+  confirmed by re-running a local `combine` sign flip (`checked_sub` →
+  `checked_add`) and seeing all three tests fail immediately.
 - No `unsafe`; no panics on caller input (typed `TtError`); measured code
   stays single-threaded, non-SIMD.

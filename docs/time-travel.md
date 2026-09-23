@@ -41,12 +41,17 @@ is really `DBMutation`'s output applied to one evolving database, the sum
 telescopes exactly to `D_t[κ] − D_base[κ]` — the difference of two values
 that are themselves always in `[0,p)` (the same argument Remark 4.2 makes
 for `F`, applied to the index's base version instead of a pin). So every
-individual stored point, and every difference `suffix` computes from two
-of them, is guaranteed to fit well within `i32`, however many versions or
-oscillations separate them. This only fails for a transcript sequence that
-is *not* an honest history of one database — exactly the untrusted input
-[`TimeTravelClient::join`] accepts from a caller — so every accumulation
-is still `checked_*`, reporting `TtError::RunningSumOverflow` rather than
+individual stored point is guaranteed to stay within `(−p,p)` — the same
+bound `rrpir_uipir::Staleness::apply` enforces on `F`, not merely `i32`'s
+much wider range — however many versions or oscillations separate it from
+the base. [`ArchiveIndex::ingest`] enforces exactly that bound: two
+individually canonical transcripts (each with `|delta| < p`, so each
+alone passes `Transcript::validate`) can still combine into a running sum
+that leaves `(−p,p)` while never approaching `i32`'s limits, and only a
+transcript sequence that is *not* an honest history of one database can
+produce that — exactly the untrusted input [`TimeTravelClient::join`]
+accepts from a caller — so every accumulation is `checked_*`, rejecting
+atomically and reporting `TtError::RunningSumOutOfRange` rather than
 wrapping or panicking, even though the honest path never triggers it (see
 `ArchiveIndex`'s module docs for the full argument).
 
@@ -55,7 +60,12 @@ wrapping or panicking, even though the honest path never triggers it (see
 `suffix(record, t)` compared to the brute-force difference between two
 directly-stored database snapshots, for every record and every retained
 `t`); `index::tests::suffix_matches_hand_computed_eq_4` (a worked example
-with two batches touching one cell in opposite directions).
+with two batches touching one cell in opposite directions);
+`index::tests::ingest_rejects_a_running_sum_outside_the_plaintext_range_even_within_i32`
+(two hand-built, individually canonical transcripts — `Transcript` has no
+public constructor, so this test decodes them from raw bytes per
+`docs/transcript-format.md` — whose combination leaves `(−p,p)` while
+staying well within `i32`, rejected atomically).
 
 ## The as-of query (Fig. 5)
 
@@ -105,6 +115,18 @@ the two are not a divergent code path); `tests/independence.rs::query_independen
 which `t` the caller will later ask for — `t` cannot leak into `qu`
 because it is not chosen until after the server has already answered).
 
+**Keeping the inner client and the archive index in lockstep.** The
+identity above relies on `F_{t̄→k}` (from `inner`) and `P(k)` (from the
+archive index) naming the *same* `k` — `TimeTravelClient` maintains
+`index.latest() == inner.version()` as an invariant, advancing both
+together only inside `apply_transcript`. Because `inner_mut()` is public
+(needed for pin moves and, for an incremental client, resize/growth
+events, none of which change `version()`), a caller could otherwise
+advance `inner` directly — e.g. call its own `apply_transcript` — and
+desynchronize the two. `apply_transcript` checks the invariant itself,
+first, and returns `TtError::Desynchronized` rather than assuming it
+still holds (test: `direct_inner_apply_is_reported_not_panicking`).
+
 ## Theorem 6.1 (time travel)
 
 > The construction of §4 (or the incremental one of §5 over it), with the
@@ -143,7 +165,17 @@ concrete `C`.
   (a reference model storing every `DB_t` directly; every record, every
   `t ∈ [0,k]`, checked from one query per record) and its deployed-`n`
   twin, `theorem_6_1_as_of_correct_for_every_version_deployed_n`
-  (`n = 1566`, Frodo).
+  (`n = 1566`, Frodo), plus `theorem_6_1_as_of_correct_across_a_moved_pin`
+  (the same check, split before/after a pin move — by patch and,
+  separately, by download — so every `t` is re-verified under a *new*
+  pin, including every `t` that now lies strictly before it). All three
+  use a workload that changes every record on every round specifically so
+  the check is non-vacuous: each asserts, by construction, that a large
+  fraction of the checked `(record, t)` pairs actually differ from `cur`
+  (a wrong sign in the as-of combination is invisible whenever they
+  don't, since `suffix` is `0` exactly there) — confirmed by flipping
+  `combine`'s subtraction locally and observing all three fail
+  immediately, then reverting the flip.
 - Index and version privacy (structural precondition): `tests/independence.rs::query_independent_of_target_version`.
 - Efficiency (one query, one answer, for every retained version): `tests/history.rs::one_query_reads_every_version`.
 
