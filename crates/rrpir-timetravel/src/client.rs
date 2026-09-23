@@ -1,0 +1,480 @@
+//! [`TimeTravelClient`] — the as-of query (paper §6.1, Fig. 5), history,
+//! retention, and joining/moved-pin support, generic over any
+//! [`IndexReader`] (Theorem 6.1).
+//!
+//! # Purpose
+//!
+//! Wraps an updatable-or-incremental index PIR client `C` with a
+//! client-side [`ArchiveIndex`], so that after an *ordinary* query (Fig.
+//! 5, steps 1-3 — unchanged, and run entirely through `C`) the client can
+//! finish it at any retained version instead of only `cur`
+//! ([`TimeTravelClient::finish_as_of`]), or read the record's whole
+//! retained history from that one query
+//! ([`TimeTravelClient::history`]). The target version never appears
+//! anywhere upstream of these two methods: [`IndexReader::read_at_pin`]
+//! (which the query path runs) has no version parameter at all, so
+//! nothing the client sends before the server has answered can depend on
+//! `t` (paper §3.3/§6: "the target version `t` never reaches the
+//! server").
+//!
+//! # Design / architecture
+//!
+//! - **Generic over `C: IndexReader`, never specialised.** This is what
+//!   makes Theorem 6.1 — "the construction of §4, or the IIPIR of §5 over
+//!   it" — apply uniformly: `rrpir-uipir::Client<S>` implements
+//!   [`IndexReader`] today, and any future incremental-index-PIR client
+//!   over §5 that implements it will too, with no change here; every
+//!   method in this module is written only against that trait.
+//! - **As-of Replay without a stored `P(t̄)`.** The paper's Eq. (4) gives
+//!   `F_{t1→t2}[i] = P(t2) − P(t1)` for two archive-relative versions;
+//!   taking `t1 = t̄` would need a value the index stores *for the pin*.
+//!   Instead this crate computes `F_{t̄→t}[i] = F_{t̄→k}[i] − (P(k) −
+//!   P(t))`, where `F_{t̄→k}` is `inner`'s own live
+//!   [`rrpir_uipir::Staleness`] (already needed for an ordinary query)
+//!   and `P(k) − P(t)` is [`ArchiveIndex::suffix`]. The two are equal
+//!   whenever the index happens to reach back to `t̄` (by Eq. (4) applied
+//!   twice and telescoped), but the right-hand side needs no assumption
+//!   about where `t̄` sits relative to the archive's floor at all — the
+//!   live `F` already carries everything from `t̄` to `k`, so the archive
+//!   only ever has to reach `t`, never `t̄`. This is what makes retention
+//!   (§6.3) independent of the pin, and correct across every pin move: a
+//!   moved pin only changes what `read_at_pin`/`staleness` return, never
+//!   how this crate's internal combining step (`value_at`) uses them.
+//! - **`inner`/`index` always advance together.** [`TimeTravelClient::new`]
+//!   and [`TimeTravelClient::join`] both start them at the same version,
+//!   and [`TimeTravelClient::apply_transcript`] is the *only* place
+//!   either one changes after that, so `index.latest() == inner.version()`
+//!   is an invariant good for the whole struct's lifetime — see that
+//!   method's doc comment for why its second step cannot fail.
+//! - **`join` bypasses `inner` entirely for validation.** A newly joining
+//!   client cannot yet trust anything decoded through its own (freshly
+//!   downloaded) hint, so the archive slice is checked against `inner`'s
+//!   *declared shape* (`num_records`/`record_cells`/`plaintext_bits`)
+//!   rather than by asking `inner` to decode anything.
+//!
+//! # Complexity
+//!
+//! `apply_transcript`: whatever `C::apply_transcript` costs, plus
+//! `O(|t|)` for the index. `finish_as_of`/`finish_current`: `C`'s
+//! `read_at_pin` cost plus `O(w log h)` (one [`ArchiveIndex::suffix`]
+//! call). `history`: the same, plus `O(m log h)` for `m` retained change
+//! versions. `join`: `O(|archive|)`.
+//!
+//! # Related files
+//!
+//! - [`crate::index::ArchiveIndex`] — the running-sum structure this
+//!   wraps.
+//! - `rrpir_uipir::IndexReader` — the generic surface `C` must implement.
+
+use crate::error::TtError;
+use crate::index::ArchiveIndex;
+use rrpir_uipir::{IndexReader, ServerAnswer, Transcript, TranscriptBounds};
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
+/// A time-travel index PIR client (paper §6): pairs any updatable- or
+/// incremental-index-PIR client `C` (via [`IndexReader`]) with a
+/// client-side [`ArchiveIndex`], and answers as-of queries, history, and
+/// retention on top of it.
+pub struct TimeTravelClient<C> {
+    inner: C,
+    index: ArchiveIndex,
+}
+
+impl<C: IndexReader> TimeTravelClient<C> {
+    /// Wrap `inner` as of its current version, with an archive index
+    /// reaching back only that far (paper §6, Theorem 6.1 — pinned at `0`
+    /// for a brand-new `inner`).
+    pub fn new(inner: C) -> Self {
+        let base = inner.version();
+        Self {
+            index: ArchiveIndex::new(base),
+            inner,
+        }
+    }
+
+    /// Join at `base` (paper §6.3, "joining client"): `inner` is a fresh
+    /// client already caught up to its current version, and `archive` is
+    /// the server's transcripts for `base+1 ..= inner.version()`, in
+    /// order (typically [`crate::VersionArchive::since`]`(base)`).
+    /// Ingested into the index only — `inner`'s own hint is assumed to
+    /// already reflect them, giving reach `[base, inner.version()]`.
+    ///
+    /// Validates every transcript in `archive` itself, against `inner`'s
+    /// declared shape, independently of whatever `inner` would decode
+    /// (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// Any [`ArchiveIndex::ingest`] error (a malformed transcript, or one
+    /// out of order within `archive`); [`TtError::JoinIncomplete`] if
+    /// `archive`, ingested from `base`, does not reach exactly
+    /// `inner.version()` (too few transcripts or too many).
+    pub fn join(inner: C, base: u32, archive: &[Transcript]) -> Result<Self, TtError> {
+        let bounds = TranscriptBounds {
+            num_records: inner.num_records(),
+            record_cells: inner.record_cells(),
+            plaintext_bits: inner.plaintext_bits(),
+        };
+        let mut index = ArchiveIndex::new(base);
+        for t in archive {
+            index.ingest(t, &bounds)?;
+        }
+        let target = inner.version();
+        if index.latest() != target {
+            return Err(TtError::JoinIncomplete {
+                base,
+                reached: index.latest(),
+                target,
+            });
+        }
+        Ok(Self { inner, index })
+    }
+
+    fn bounds(&self) -> TranscriptBounds {
+        TranscriptBounds {
+            num_records: self.inner.num_records(),
+            record_cells: self.inner.record_cells(),
+            plaintext_bits: self.inner.plaintext_bits(),
+        }
+    }
+
+    /// `StalenessUpdate`, extended: fold `t` into both `inner` and the
+    /// archive index, keeping them in lockstep so
+    /// [`TimeTravelClient::reach`] always extends together with `inner`'s
+    /// version.
+    ///
+    /// # Errors
+    ///
+    /// [`TtError::Desynchronized`] if `index.latest() != inner.version()`
+    /// — checked first, before either side is touched. This can only
+    /// happen if a caller advanced `inner` directly through
+    /// [`TimeTravelClient::inner_mut`] (e.g. calling its own
+    /// `apply_transcript`) instead of coming through this method; see
+    /// that method's doc comment for which operations are safe to run
+    /// through it instead. Otherwise, any error `inner`'s own
+    /// [`IndexReader::apply_transcript`] returns — the untrusted-input
+    /// boundary, checked next, so on error neither `inner` nor the index
+    /// changes. (Given both checks pass, the index's own
+    /// [`ArchiveIndex::ingest`] call that follows validates against the
+    /// exact same bounds and expects the exact same next version, so it
+    /// cannot itself fail; see the module docs' invariant.)
+    pub fn apply_transcript(&mut self, t: &Transcript) -> Result<(), TtError> {
+        let index_latest = self.index.latest();
+        let inner_version = self.inner.version();
+        if index_latest != inner_version {
+            return Err(TtError::Desynchronized {
+                index_latest,
+                inner_version,
+            });
+        }
+        self.inner.apply_transcript(t)?;
+        let bounds = self.bounds();
+        self.index.ingest(t, &bounds).expect(
+            "checked index.latest() == inner.version() above, and inner.apply_transcript \
+             just accepted t at that same version under the same bounds, so ingest cannot fail",
+        );
+        Ok(())
+    }
+
+    /// The wrapped index-PIR client.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+
+    /// The wrapped index-PIR client, mutably. Safe to use for anything
+    /// that does not advance `inner`'s tracked version on its own:
+    /// drawing/finishing queries, pin moves
+    /// (`move_pin_by_patch`/`move_pin_by_download`), and — for an
+    /// incremental client — resize or row-growth events, none of which
+    /// change `version()`.
+    ///
+    /// **Never call `inner`'s own `apply_transcript` through this
+    /// method.** Every transcript must go through
+    /// [`TimeTravelClient::apply_transcript`] instead, which advances
+    /// `inner` and the archive index together; advancing `inner` alone
+    /// desynchronizes them, and the *next* call to
+    /// [`TimeTravelClient::apply_transcript`] will report
+    /// [`TtError::Desynchronized`] rather than silently miscounting
+    /// versions (or, before that check existed, panicking).
+    pub fn inner_mut(&mut self) -> &mut C {
+        &mut self.inner
+    }
+
+    /// The versions this client can currently answer an as-of query for:
+    /// the archive index's floor through `inner`'s current version.
+    pub fn reach(&self) -> RangeInclusive<u32> {
+        self.index.base()..=self.inner.version()
+    }
+
+    /// `D_cur[i]` for the record `p`/`a` were queried and answered for —
+    /// equivalent to `finish_as_of(p, a, inner.version())`, provided so a
+    /// caller driving only the [`IndexReader`] surface never needs a
+    /// second, concrete-typed "finish" path for the non-as-of case.
+    ///
+    /// # Errors
+    ///
+    /// Any [`IndexReader::read_at_pin`] error.
+    pub fn finish_current(&self, p: &C::Pending, a: &ServerAnswer) -> Result<C::Record, TtError> {
+        self.finish_as_of(p, a, self.inner.version())
+    }
+
+    /// The as-of query (paper Fig. 5): `D_t[i]` for the record `p`/`a`
+    /// were queried and answered for, at any retained version `t`
+    /// ([`TimeTravelClient::reach`]), before or after `inner`'s pin. `t`
+    /// is a parameter only of this step — steps 1-3 (`p`, `a`) were
+    /// already fixed before `t` is ever named, so nothing sent to (or
+    /// received from) the server can depend on it.
+    ///
+    /// # Errors
+    ///
+    /// Any [`IndexReader::read_at_pin`] error, or
+    /// [`TtError::VersionOutOfReach`] if `t` is outside
+    /// [`TimeTravelClient::reach`].
+    pub fn finish_as_of(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+        t: u32,
+    ) -> Result<C::Record, TtError> {
+        let (record, v) = self.inner.read_at_pin(p, a)?;
+        let out = self.value_at(record, t, &v)?;
+        Ok(self.inner.decode(out))
+    }
+
+    /// `D_t[i]`, given `i`'s value at the pin (`v_pin`, i.e.
+    /// `D_{t̄}[i]`) and the as-of-Replay identity derived in the module
+    /// docs from the paper's Eq. (4): combine `inner`'s live
+    /// `F_{t̄→k}[i]` with `-`[`ArchiveIndex::suffix`]`(record, t)` and run
+    /// the same [`rrpir_uipir::replay`] the base construction uses for
+    /// `cur`.
+    fn value_at(&self, record: u32, t: u32, v_pin: &[u32]) -> Result<Vec<u32>, TtError> {
+        let suffix = self.index.suffix(record, t)?;
+        let f = self.inner.staleness().record(record);
+        let delta = combine(f, &suffix, record)?;
+        let delta = if delta.is_empty() {
+            None
+        } else {
+            Some(delta.as_slice())
+        };
+        Ok(rrpir_uipir::replay(
+            v_pin,
+            delta,
+            self.inner.plaintext_bits(),
+        ))
+    }
+
+    /// The full retained history of one record from a single query (paper
+    /// §6.1's footnote, "one query yields the whole retained history"):
+    /// its value at the base of [`TimeTravelClient::reach`] and at every
+    /// later version in the reach where one of its cells changed —
+    /// constant in between.
+    ///
+    /// # Errors
+    ///
+    /// Any [`IndexReader::read_at_pin`] error.
+    pub fn history(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+    ) -> Result<Vec<(u32, C::Record)>, TtError> {
+        let (record, v) = self.inner.read_at_pin(p, a)?;
+        let floor = self.index.base();
+        let mut versions: Vec<u32> = self
+            .index
+            .change_versions(record)
+            .into_iter()
+            .filter(|&ver| ver > floor)
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+
+        let mut out = Vec::with_capacity(versions.len() + 1);
+        let at_floor = self.value_at(record, floor, &v)?;
+        out.push((floor, self.inner.decode(at_floor)));
+        for ver in versions {
+            let value = self.value_at(record, ver, &v)?;
+            out.push((ver, self.inner.decode(value)));
+        }
+        Ok(out)
+    }
+
+    /// Advance the retention floor to `floor` (§6.3): forgets archive
+    /// data at or before it, shrinking [`TimeTravelClient::reach`] from
+    /// below. A `floor` at or below the current floor is a no-op —
+    /// retention only ever moves forward.
+    ///
+    /// # Errors
+    ///
+    /// [`TtError::VersionOutOfReach`] if `floor > inner.version()` — a
+    /// client cannot retain data past a version it has not reached yet.
+    pub fn prune_before(&mut self, floor: u32) -> Result<(), TtError> {
+        let latest = self.inner.version();
+        if floor > latest {
+            return Err(TtError::VersionOutOfReach {
+                requested: floor,
+                floor: self.index.base(),
+                latest,
+            });
+        }
+        self.index.prune_before(floor);
+        Ok(())
+    }
+}
+
+/// `f − suffix`, merged over each side's sparse `(cell, value)` entries,
+/// dropping cells that net to zero. `f` (`inner`'s live `F[record]`) and
+/// `suffix` ([`ArchiveIndex::suffix`]'s output) are each already checked
+/// differences of in-range database values (see `index`'s module docs),
+/// so their combination — `D_t[i] − D_{t̄}[i]`, Remark 4.2's invariant
+/// applied to the target version — is too; `checked_sub` here guards that
+/// rather than assuming it silently, since `suffix` ultimately traces
+/// back to whatever archive a caller supplied to
+/// [`TimeTravelClient::join`].
+fn combine(
+    f: Option<&[(u32, i32)]>,
+    suffix: &[(u32, i32)],
+    record: u32,
+) -> Result<Vec<(u32, i32)>, TtError> {
+    let mut merged: BTreeMap<u32, i32> = BTreeMap::new();
+    if let Some(entries) = f {
+        for &(cell, delta) in entries {
+            merged.insert(cell, delta);
+        }
+    }
+    for &(cell, delta) in suffix {
+        let entry = merged.entry(cell).or_insert(0);
+        *entry = entry
+            .checked_sub(delta)
+            .ok_or(TtError::RunningSumOutOfRange { record, cell })?;
+    }
+    Ok(merged.into_iter().filter(|&(_, d)| d != 0).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rrpir_lwe::{Database, Frodo, Layout, LweConfig, setup};
+    use rrpir_uipir::{Client, Server, Update};
+
+    fn deploy() -> (Server<Frodo>, rrpir_uipir::SetupPublic<Frodo>) {
+        let layout = Layout::new(4, 2, 1).unwrap();
+        let config = LweConfig::new(32, 8).unwrap();
+        let db = Database::from_records(layout, &[1, 2, 3, 4, 5, 6, 7, 8], 8).unwrap();
+        let built = setup::<Frodo>(config, db, [6u8; 32]).unwrap();
+        Server::new(built, 0)
+    }
+
+    #[test]
+    fn new_client_reaches_only_its_own_construction_version() {
+        let (_server, public) = deploy();
+        let client = Client::<Frodo>::new(&public, 0);
+        let tt = TimeTravelClient::new(client);
+        assert_eq!(tt.reach(), 0..=0);
+    }
+
+    #[test]
+    fn apply_transcript_keeps_inner_and_index_in_lockstep() {
+        let (mut server, public) = deploy();
+        let client = Client::<Frodo>::new(&public, 0);
+        let mut tt = TimeTravelClient::new(client);
+
+        let trans = server
+            .apply_batch(&[Update {
+                index: 1,
+                value: vec![50, 60],
+            }])
+            .unwrap();
+        tt.apply_transcript(&trans).unwrap();
+        assert_eq!(tt.reach(), 0..=1);
+        assert_eq!(tt.inner().version(), 1);
+    }
+
+    /// C1: `inner_mut()` is public, so a caller can advance `inner`
+    /// directly instead of through `TimeTravelClient::apply_transcript`,
+    /// desynchronizing `index.latest()` from `inner.version()`. The next
+    /// `apply_transcript` call must report this as a typed error, not
+    /// panic in the `.expect()` that assumes the two stay in lockstep.
+    #[test]
+    fn direct_inner_apply_is_reported_not_panicking() {
+        let (mut server, public) = deploy();
+        let client = Client::<Frodo>::new(&public, 0);
+        let mut tt = TimeTravelClient::new(client);
+
+        let trans1 = server
+            .apply_batch(&[Update {
+                index: 0,
+                value: vec![1, 1],
+            }])
+            .unwrap();
+        // Bypass TimeTravelClient::apply_transcript entirely: the index
+        // never learns about trans1, but inner does.
+        tt.inner_mut().apply_transcript(&trans1).unwrap();
+        assert_eq!(tt.inner().version(), 1);
+
+        let trans2 = server
+            .apply_batch(&[Update {
+                index: 1,
+                value: vec![2, 2],
+            }])
+            .unwrap();
+        assert_eq!(
+            tt.apply_transcript(&trans2),
+            Err(TtError::Desynchronized {
+                index_latest: 0,
+                inner_version: 1
+            }),
+            "must report the desync as a typed error instead of panicking \
+             in the index.ingest().expect(...)"
+        );
+        // The rejection must not have mutated anything further.
+        assert_eq!(tt.inner().version(), 1);
+    }
+
+    #[test]
+    fn prune_before_rejects_a_floor_past_the_current_version() {
+        let (_server, public) = deploy();
+        let client = Client::<Frodo>::new(&public, 0);
+        let mut tt = TimeTravelClient::new(client);
+        assert_eq!(
+            tt.prune_before(1).unwrap_err(),
+            TtError::VersionOutOfReach {
+                requested: 1,
+                floor: 0,
+                latest: 0
+            }
+        );
+    }
+
+    /// `join`'s own final check: an archive slice that does not reach the
+    /// inner client's current version is rejected, independent of
+    /// whether each individual transcript in it was fine.
+    #[test]
+    fn join_rejects_an_archive_that_falls_short() {
+        let (mut server, public) = deploy();
+        let mut joiner = Client::<Frodo>::new(&public, 0);
+        let trans = server
+            .apply_batch(&[Update {
+                index: 0,
+                value: vec![9, 9],
+            }])
+            .unwrap();
+        // The joiner's own hint/version is already caught up to version
+        // 1 (as a real download would leave it), but the archive handed
+        // to `join` is withheld -- `join` must notice the shortfall
+        // itself rather than trusting the caller's claimed `base`.
+        joiner.apply_transcript(&trans).unwrap();
+        // `TimeTravelClient<Client<Frodo>>` is not `Debug` (`Client`
+        // carries no such bound), so match the `Result` directly instead
+        // of `unwrap_err`.
+        let result = TimeTravelClient::join(joiner, 0, &[]);
+        assert!(matches!(
+            result,
+            Err(TtError::JoinIncomplete {
+                base: 0,
+                reached: 0,
+                target: 1
+            })
+        ));
+    }
+}
