@@ -1,16 +1,32 @@
 #![warn(missing_docs)]
-//! Base LWE index-PIR schemes: FrodoPIR and SimplePIR, one engine.
-//!
-//! Implements the paper's §4.1 `Setup / Query / Answer / Recover` (Fig. 3) as
-//! a single engine generic over the scheme (layout `ℓ`, secret/error
-//! distributions `χ_s, χ_e`, LWE dimension `n`, noise bound), plus the
-//! entry-level hint patch (`H[:,x] += γ·A[:,r]`, Eq. 2 — the incremental
-//! baseline this paper's Rewind is measured against in `rrpir-uipir`),
-//! parallel setup, FrodoPIR-style query/decode precomputation, and
-//! noise-budget-driven parameter selection.
-//!
-//! Planned modules (populated starting in S1): the `LweScheme` trait and its
-//! `Frodo` / `Simple` implementations; `Layout` / `Database` / `PublicMatrix`
-//! (stored transposed, expanded column by column from a ChaCha20 seed) /
-//! `Hint`; samplers; the shared blocked matvec kernel; `patch_hint`;
-//! `pir_params` (noise-budget selection, ported from IKPIR).
+#![doc = include_str!("../README.md")]
+
+pub mod error;
+pub mod layout;
+pub mod noise;
+pub mod parallel;
+pub mod patch;
+pub mod pir;
+pub mod prepared;
+pub mod scheme;
+pub mod size;
+
+pub(crate) mod arith;
+pub(crate) mod matvec;
+pub(crate) mod sampler;
+
+pub use error::LweError;
+pub use layout::Layout;
+pub use noise::{
+    DEFAULT_KAPPA, Geometry, MAX_PLAINTEXT_BITS, index_pir_params, max_plaintext_bits, meets_budget,
+};
+pub use patch::{CellDelta, patch_hint};
+pub use pir::{
+    Answer, Database, Hint, LweConfig, PublicMatrix, PublicParams, Query, QueryState, Seed, Setup,
+    answer, compute_hint, compute_hint_parallel, expand_public_matrix,
+    expand_public_matrix_parallel, query, random_seed, recover, setup, setup_parallel,
+};
+pub use prepared::{
+    PreparedQuery, PreparedState, prepare, query_prepared, recover_prepared, repair_prepared,
+};
+pub use scheme::{Frodo, LweScheme, Simple};
