@@ -75,4 +75,28 @@ Invariants to keep:
   `Q_VALUES_DEV`, `t5_pin_policy`'s `--q-max` default) rather than assume
   `--config dev-*` alone makes it fast — `scripts/smoke.sh` calls every
   bench exactly the same way, with no extra flags, so the bench itself is
-  the only place such a reduction can live.
+  the only place such a reduction can live. `t4_incremental`'s `resize`/
+  `append-rows` sub-experiments follow the same rule from the other
+  direction: their own capacity (`C0`) is independent of `--config`'s `N`,
+  but they still reuse `--config`'s `record_bits` (so a `dev-*` config's
+  small `record_bits` keeps `w`, and hence the noise-budget-driven
+  `plaintext_bits`, small even as their own capacity grows well past the
+  config's own `N`).
+- `TimeTravelClient::move_pin_by_patch` (via `inner_mut()`) always moves
+  the pin to the caller's *current* version — there is no way to move it
+  to an arbitrary earlier version directly. `t3_timetravel` lands a pin at
+  a specific earlier version by interleaving: apply transcripts up to that
+  version, patch, then apply the rest. `TimeTravelClient` also exposes no
+  accessor for its own internal `ArchiveIndex` (only `reach()`); a bench
+  needing `points()`/`memory_bytes()` (`t3_timetravel`'s archive columns)
+  feeds a second, bench-owned `ArchiveIndex` the same transcripts purely
+  for instrumentation, never for `finish_as_of`/`history` themselves.
+- `rrpir_iipir::IncServer` exposes no database accessor (no `db()`/
+  `inner()`, unlike `rrpir_uipir::Server`), and its `setup` always calls
+  the *serial* `rrpir_lwe::setup` internally (no `setup_parallel`-backed
+  constructor exists). A bench needing "the current value of a slot" (to
+  build a batch that changes every one of a record's cells, as
+  `staleness_build`'s bump trick does for a UIPIR `Database`) must track
+  it itself in a shadow structure (`t4_incremental`); a bench measuring
+  `IncServer::setup` at paper scale pays that serial cost with no
+  workaround, documented in the module's "Expected wall-clock".
