@@ -39,8 +39,9 @@
 //! clean single doubling (`resizes == 4`, asserted). `setup_s_total` sums
 //! the wall-clock of only the batches that actually resized -- a
 //! `t1_lwe_ops`-`setup_s`-comparable, non-repeatable cost, so, like that
-//! column, this is a single sample, never a `Stats` five-tuple (also why
-//! the master plan's own column names here are singular).
+//! column, this is a single sample, never a `Stats` five-tuple -- hence
+//! the singular column names below (`setup_s_total`, not a
+//! `_median_ns`/`_mean_ns`/... five-tuple).
 //!
 //! **`append-rows`** (one row): same start-capacity constants,
 //! `ResizeMode::AppendRows`, pre-filled to exactly one free slot so a
