@@ -14,7 +14,7 @@ columns once the scripts exist.
 | **T2** | Rewind vs patch: measured per-cell price ratio `patch/rewind` (paper: `n` vs 1), measured break-even `Q*` vs the paper's `Q < n−1`; the `(Q+1)/n` fraction. Derived from T1 CSVs by the report. | §2.3, §4.5, §8.1 | `report.sh` (from T1) |
 | **F1** | Client work over an epoch vs `Q` (queries per epoch): patch-every-batch, deferred patch (patch before each query), Rewind with a fixed pin, Rewind + break-even rule; measured time and exact multiply-add counts. | §4.5, §8.2 | `f1-epoch.sh` → `results/f1_epoch.csv` |
 | **F2** | Per-query client cost vs staleness `c` (Query+Rewind+Recover+Replay), Recover as baseline: linear in `c`, ≈doubles at `c≈nw`; server-side Rewind curve; client-restricted vs full Rewind (SimplePIR `ℓ>1`). | §8.1 ("at most doubles … while `c ≤ nw`") | `f2-staleness.sh` → `results/f2_staleness_curve.csv` |
-| **T3** | Time travel: server time and bytes identical for every target `t` (answer at `cur`); client as-of overhead (archive lookups + Replay) vs distance to pin, before and after the pin; history of one record over a window of `W` versions from one query; archive bytes per version and index memory. | §6, Def. 3.4 efficiency, Thm 6.1 | `t3-timetravel.sh` → `results/t3_timetravel.csv` |
+| **T3** | Time travel: server time and bytes identical for every target `t` (answer at `cur`); client as-of overhead (archive lookups + Replay) vs distance to pin, before and after the pin; history of one record over a window of `W` versions from one query; archive bytes per version and index memory. | §6, Def. 3.6 efficiency, Thm 6.1 | `t3-timetravel.sh` → `results/t3_timetravel.csv` |
 | **T4** | Incremental: insert/update/delete throughput (server DBMutation incl. validation; client StalenessUpdate); resizing: measured amortized server work per insert over a doubling growth run (Prop 5.2, `O(nw)`/insert, in multiply-adds and seconds); growth without a new hint (Rem 5.3): wall-clock of `grow_rows` at server and client, bytes appended, zero LWE multiply-adds, hint bit-identical. | §5 | `t4-incremental.sh` → `results/t4_incremental.csv` |
 | **T5** | Pin policy (exact counts, no crypto): queries until the break-even rule fires (never before `n` for non-returning cells; ≈`2n` for one new cell per query); the single-changed-cell trace where the rule is 2-competitive (its own named trace); rare-query client; observed ratio vs offline optimum on synthetic traces. | §8.2 | `t5-pin-policy.sh` → `results/t5_pin_policy.csv` |
 | **T6** | `eth_getBalance`: KV-SCF `(d,z)=(2,4)`, SimplePIR, `f=64`, `value_bits=112` (balance 96 ‖ checksum 16), `pb=8`, 22 cells/slot — the CANS deployment's slot geometry and `2^-64` collision bound (the deployment used `f=32` plus a 32-bit key tag verified inside a 144-bit value; the two layouts have the same slot size and the same collision bound); per-block op counts replayed from the 959-block mainnet trace of the CANS deployment (inserts/updates/deletes), synthetic keys and balance deltas; measured transcript entries/bytes per block (vs CANS 10.8 kB and 3 559 touched cells), archive per day/week/30 days, client StalenessUpdate per block, as-of keyword query cost and bytes, history of one address, at a scaled store (2^22 slots; paper scale 2^28 does not fit a 16 GB machine; stated). | §9 | `t6-eth.sh` → `results/t6_eth.csv` |
@@ -28,3 +28,64 @@ CSVs into Markdown + LaTeX tables (`results/report/`), including the T2 derivati
 256 MiB), `simple-20` (2^20 × 1 KiB = 1 GiB; with `pb=8` this is exactly the paper's
 `ρ=ω=2^15` example), plus small-record variants (32 B) for F2. `pb` auto-derived from the noise budget (`docs/parameters.md`) and
 recorded in every CSV row. Measurement machine recorded in `docs/bench-machine.md`.
+
+## Output columns
+
+The columns `rrpir_bench::report` (`scripts/report.sh`) renders per ID — the full schema of
+each CSV is its bench's own `HEADER` constant (`crates/rrpir-bench/benches/*.rs`,
+`src/bin/paper_constants.rs`); this is the curated subset the report's Markdown/LaTeX tables
+show. A missing CSV renders as "not run"; every column not listed here is still in the CSV,
+just not in the report's own tables.
+
+- **N0** (`n0_constants.csv`): `lwe_dim`, `num_records`, `record_bits`, `hint_mib`, `l_bits`,
+  `threshold_percent`, `c_times_percent` — one row per `n ∈ {1024, 1275}`. The Sec. 9 archive
+  projections (MB/day, GB/week, GB/30 days, months to outgrow the store) are printed by
+  `paper_constants` to stdout only, never written to this CSV; `REPRODUCIBILITY.md` quotes
+  them from a real run's output.
+- **T1** (`t1_lwe_ops.csv`, `t1_staleness_ops.csv`): base scheme — `config`, `backend`,
+  `setup_s`, `hint_bytes`, `query_bytes`, `answer_bytes`, `query_median_ns`,
+  `answer_median_ns`, `answer_gbps_logical`, `recover_median_ns`,
+  `recover_prepared_median_ns`. Per-op/entry (Phase A, one row per `update_kind`):
+  `entries_per_op`, `apply_batch_median_ns`, `codec_bytes_per_entry`,
+  `fixed_width_bits_per_entry`, `staleness_apply_median_ns`. Vs. staleness `c` (Phase B, one
+  row per `spread`/`c`): `rewind_restricted_ns_per_cell`, `rewind_full_ns_per_cell`,
+  `rewind_server_median_ns`, `replay_median_ns`, `patch_ns_per_cell`,
+  `service_patch_ns_per_cell`, `repair_ns_per_cell_per_pair`.
+- **T2** (derived by the report from `t1_staleness_ops.csv`, no CSV of its own): per
+  `config`/`backend`/`spread`/`c` — `ratio_restricted`/`ratio_full` (`patch_ns_per_cell` over
+  each Rewind variant, the measured "n vs. 1" price ratio) and `q_star`/`n_minus_1` (the
+  measured break-even point next to the paper's bound). `q_star`'s `maintain` term is read as
+  Phase A's `staleness_apply_median_ns` for the paired `update_kind` (`records ↔ full-record`,
+  `uniform ↔ k-cells`) — the report's own reading of the plan's `Q* = (patch − maintain) /
+  rewind` formula, called out in the rendered table's own caption; see
+  `rrpir_bench::report`'s module docs for the full reasoning.
+- **F1** (`f1_epoch.csv`): `config`, `backend`, `strategy`, `q`, `client_total_median_ns`,
+  `strategy_median_ns`, `pin_moves`, `ratio_vs_patch_every_batch` next to
+  `paper_bound_q_plus_1_over_n` (both already computed by the bench, not derived by the
+  report).
+- **F2** (`f2_staleness_curve.csv`): `config`, `backend`, `spread`, `c`, `c_over_nw`,
+  `query_median_ns`, `rewind_restricted_median_ns`, `rewind_full_median_ns`,
+  `recover_median_ns`, `replay_median_ns`, `client_total_ns`.
+- **T3** (`t3_timetravel.csv`): `config`, `backend`, `window`, `phase`, `target_label`,
+  `target_t`, `finish_as_of_median_ns`, `finish_current_median_ns`, `as_of_extra_ns`,
+  `server_answer_median_ns`, `history_median_ns`, `history_versions`,
+  `archive_encoded_bytes_per_version`, `fixed_width_bytes_per_version`.
+- **T4** (`t4_incremental.csv`, three sub-tables by `row_kind`): op throughput —
+  `op_kind`, `entries_per_op`, `fill_live`, `fill_capacity`, `server_apply_median_ns`,
+  `client_apply_median_ns`. Resizing — `resize_start_capacity`, `resize_final_capacity`,
+  `resizes`, `inserts`, `setup_work_madds_total`, `setup_s_total`,
+  `amortized_madds_per_insert`, `nw`, `amortized_ratio`. Append-rows — `grow_start_capacity`,
+  `grow_old_rows`, `grow_new_rows`, `grow_server_ns`, `grow_client_ns`,
+  `grow_bytes_appended`, `grow_setup_work_madds`, `hint_unchanged`.
+- **T5** (`t5_pin_policy.csv`): `config`, `lwe_dim`, `trace`, `policy`, `q_max`, `queries`,
+  `first_move_at`, `moves`, `total_cost`, `opt_cost`, `ratio`.
+- **T6** (`t6_eth.csv`, one row per replayed `--config`/`--slots` combination —
+  per-block detail is `t6_eth_blocks.csv`, not tabulated by the report): `store_slots`,
+  `scaled_from_slots`, `fill_fraction`, `blocks_replayed`, `mean_entries_per_block`,
+  `mean_codec_bytes_per_block`, `mean_touched_cells_cans_per_block`,
+  `entries_ratio_vs_cans`, `bytes_ratio_vs_cans`, `archive_codec_bytes_{1day,1week,30days}`,
+  `hint_bytes`, `query_median_ns`, `server_answer_median_ns`, `t_k` /
+  `finish_as_of_k_median_ns`, `t_k_minus_100` / `finish_as_of_k_minus_100_median_ns` (the
+  "mid" probe, `k − min(100, k/3)` so it stays distinct from the floor probe at a small
+  window), `t_floor` / `finish_as_of_floor_median_ns`, `history_median_ns`,
+  `history_versions`.
