@@ -63,3 +63,8 @@ paper.
 | `benches/t3_timetravel` | time travel: `t`-independent server cost, client as-of overhead, history, archive storage |
 | `benches/t4_incremental` | incremental insert/update/delete throughput, resize amortization, growth without a new hint |
 | `benches/t5_pin_policy` | the pin-moving policies vs the offline optimum |
+
+`t3_timetravel`'s `archive_point_payload_bytes` column is the payload of
+the stored `(version, running-sum)` points only (`ArchiveIndex::memory_bytes()`),
+excluding the client-side index's hash-map overhead — its resident memory
+is larger.

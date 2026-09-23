@@ -36,7 +36,7 @@
 //! should read approximately zero, which is itself a check that the
 //! efficiency clause holds.
 //!
-//! Archive instrumentation (`archive_points`, `archive_point_bytes`,
+//! Archive instrumentation (`archive_points`, `archive_point_payload_bytes`,
 //! `archive_encoded_bytes_per_version`, `fixed_width_bytes_per_version`,
 //! `ingest_ns_per_entry`) is computed once per window from a *second,
 //! bench-owned* `rrpir_timetravel::ArchiveIndex`/`VersionArchive` fed the
@@ -44,6 +44,10 @@
 //! internal index (only `reach()`), so this is the only way to read
 //! `points()`/`memory_bytes()` directly; it is never used for
 //! `finish_as_of`/`history`, which always go through the real client.
+//! `archive_point_payload_bytes` (`ArchiveIndex::memory_bytes()`) is the
+//! payload of the stored `(version, running-sum)` points only, excluding
+//! the index's hash-map overhead -- a lower bound, not this structure's
+//! resident size, which is larger (`ArchiveIndex::memory_bytes`'s own doc).
 //!
 //! # Timing discipline
 //!
@@ -129,7 +133,7 @@ const HEADER: &[&str] = &[
     "query_bytes", "answer_bytes",
     "history_median_ns", "history_mean_ns", "history_min_ns", "history_max_ns",
     "history_stddev_ns", "history_versions",
-    "archive_points", "archive_point_bytes", "archive_encoded_bytes_per_version",
+    "archive_points", "archive_point_payload_bytes", "archive_encoded_bytes_per_version",
     "fixed_width_bytes_per_version", "ingest_ns_per_entry",
 ];
 
@@ -156,7 +160,7 @@ struct WindowConstants {
     history: Stats,
     history_versions: u32,
     archive_points: usize,
-    archive_point_bytes: usize,
+    archive_point_payload_bytes: usize,
     archive_encoded_bytes_per_version: f64,
     fixed_width_bytes_per_version: f64,
     ingest_ns_per_entry: f64,
@@ -374,7 +378,7 @@ fn run<S: LweScheme>(
             history: history_stats,
             history_versions: history_result.len() as u32,
             archive_points: shadow_index.points(),
-            archive_point_bytes: shadow_index.memory_bytes(),
+            archive_point_payload_bytes: shadow_index.memory_bytes(),
             archive_encoded_bytes_per_version: archive.encoded_bytes() as f64 / f64::from(window),
             fixed_width_bytes_per_version: fixed_width_bits_total as f64 / 8.0 / f64::from(window),
             ingest_ns_per_entry: ingest_stats.median_ns / first_trans.len() as f64,
@@ -445,7 +449,7 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&win_const.history));
             row.push(win_const.history_versions.to_string());
             row.push(win_const.archive_points.to_string());
-            row.push(win_const.archive_point_bytes.to_string());
+            row.push(win_const.archive_point_payload_bytes.to_string());
             row.push(win_const.archive_encoded_bytes_per_version.to_string());
             row.push(win_const.fixed_width_bytes_per_version.to_string());
             row.push(win_const.ingest_ns_per_entry.to_string());
@@ -489,7 +493,7 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&win_const.history));
             row.push(win_const.history_versions.to_string());
             row.push(win_const.archive_points.to_string());
-            row.push(win_const.archive_point_bytes.to_string());
+            row.push(win_const.archive_point_payload_bytes.to_string());
             row.push(win_const.archive_encoded_bytes_per_version.to_string());
             row.push(win_const.fixed_width_bytes_per_version.to_string());
             row.push(win_const.ingest_ns_per_entry.to_string());
