@@ -313,17 +313,47 @@ pub fn simulate_policy(trace: &Trace, n: u32, policy: &mut impl PinPolicy) -> Si
 /// plan): `best[0] = 0`, `best[b] = min_{a<b}(best[a] + rent(a,b) +
 /// n·S(a,b))`, `OPT = min_{a<=T}(best[a] + rent(a,T))` (the last segment is
 /// never patched). The outer loop over `a` maintains the database state at
-/// `a` incrementally (one more event folded in per outer step); the inner
-/// sweep over `b` maintains `S(a,b)`/`rent(a,b)` incrementally too, so nothing
-/// is ever recomputed from a full snapshot (module docs).
+/// `a` incrementally (one more event folded in per outer step, never
+/// recomputed); the inner sweep over `b` maintains `S(a,b)`/`rent(a,b)`
+/// incrementally too.
+///
+/// # Performance
+///
+/// `S(a,b)`'s cell universe is small integers assigned by this crate's own
+/// trace generators, so the inner sweep's per-cell state (`support`: is
+/// this cell currently in `supp F` relative to `a`?) is a generation
+/// -tagged `Vec` rather than a `HashMap`/`HashSet`: `changed_gen[cell] ==
+/// sweep_id` means "in the support for the sweep currently running",
+/// letting a new outer iteration "clear" the whole structure in `O(1)` (one
+/// counter bump) instead of `O(universe)` — at `T` in the tens of thousands
+/// (paper-scale traces), the `O(T²)` DP would otherwise spend most of its
+/// time hashing. `state_at_a` (the persistent database state, which is
+/// never cleared, only ever extended) stays a plain sentinelled `Vec` for
+/// the same reason.
 pub fn opt_dp(trace: &Trace, n: u32) -> u64 {
     let t = trace.events.len();
+    let universe = trace
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            TraceEvent::Batch(writes) => writes.iter().map(|&(cell, _)| cell).max(),
+            TraceEvent::Query => None,
+        })
+        .max()
+        .map(|m| m as usize + 1)
+        .unwrap_or(0);
+
+    /// Sentinel for "never written" in `state_at_a` — safe as long as no
+    /// trace ever legitimately writes this value (this crate's generators
+    /// only ever write small non-negative values).
+    const UNSET: i64 = i64::MIN;
+
     let mut best = vec![u64::MAX; t + 1];
     best[0] = 0;
 
-    let mut state_at_a: HashMap<u32, i64> = HashMap::new();
-    let mut since_a: HashMap<u32, i64> = HashMap::new();
-    let mut changed: HashSet<u32> = HashSet::new();
+    let mut state_at_a = vec![UNSET; universe];
+    let mut changed_gen = vec![0u32; universe];
+    let mut sweep_id = 0u32;
     let mut opt = u64::MAX;
 
     for a in 0..=t {
@@ -331,32 +361,38 @@ pub fn opt_dp(trace: &Trace, n: u32) -> u64 {
             && let TraceEvent::Batch(writes) = &trace.events[a - 1]
         {
             for &(cell, value) in writes {
-                state_at_a.insert(cell, value);
+                state_at_a[cell as usize] = value;
             }
         }
         debug_assert_ne!(best[a], u64::MAX, "best[a] must already be finalized");
 
-        since_a.clear();
-        changed.clear();
+        sweep_id += 1; // O(1) "clear" of changed_gen relative to this a.
+        let mut support: u64 = 0;
         let mut rent: u64 = 0;
         for (b, event) in trace.events.iter().enumerate().skip(a) {
             match event {
                 TraceEvent::Batch(writes) => {
                     for &(cell, value) in writes {
-                        since_a.insert(cell, value);
-                        if state_at_a.get(&cell).copied() == Some(value) {
-                            changed.remove(&cell);
-                        } else {
-                            changed.insert(cell);
+                        let idx = cell as usize;
+                        let currently_in_support = changed_gen[idx] == sweep_id;
+                        let matches_pin = state_at_a[idx] == value;
+                        if matches_pin {
+                            if currently_in_support {
+                                changed_gen[idx] = 0; // never equals a future sweep_id
+                                support -= 1;
+                            }
+                        } else if !currently_in_support {
+                            changed_gen[idx] = sweep_id;
+                            support += 1;
                         }
                     }
                 }
                 TraceEvent::Query => {
-                    rent += changed.len() as u64;
+                    rent += support;
                 }
             }
             let boundary = b + 1;
-            let candidate = best[a] + rent + u64::from(n) * changed.len() as u64;
+            let candidate = best[a] + rent + u64::from(n) * support;
             if candidate < best[boundary] {
                 best[boundary] = candidate;
             }
