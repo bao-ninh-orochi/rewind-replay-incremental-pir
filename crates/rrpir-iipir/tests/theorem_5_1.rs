@@ -115,8 +115,8 @@ proptest! {
 /// A fixed, hand-picked sequence (insert, insert, insert, delete, re-insert
 /// into the freed slot, update, insert-at) at each scheme's *deployed* LWE
 /// dimension, small capacity so the run stays fast. Complements the toy-`n`
-/// proptest above per the master plan's "do not establish correctness only
-/// at a toy dimension".
+/// proptest above: correctness established only at a toy LWE dimension
+/// would leave `n`-dependent bugs unfound.
 #[test]
 fn theorem_5_1_matches_reference_model_deployed_n() {
     run_deployed::<Frodo>(Frodo::DEFAULT_LWE_DIM);

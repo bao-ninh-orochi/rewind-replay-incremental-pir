@@ -209,8 +209,8 @@ identity except mapping the all-zero record to `None`).
 including re-inserts into slots freed earlier in the same run, both schemes,
 toy `n`, checked against a plain-Rust reference model with no crypto) and
 `theorem_5_1_matches_reference_model_deployed_n` (a fixed sequence at each
-scheme's deployed LWE dimension, per the master plan's "do not establish
-correctness only at a toy dimension").
+scheme's deployed LWE dimension, since correctness established only at a toy
+dimension would leave `n`-dependent bugs unfound).
 
 ### Proposition 5.2 (resizing)
 
