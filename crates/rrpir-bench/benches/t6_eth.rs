@@ -100,7 +100,8 @@
 //! does not depend on the target version -- the same "one fixed
 //! (Pending, Answer) pair" convention `t3_timetravel`'s own plan uses):
 //! `query_ns`/`server_answer_ns` (repeated draws/answers of that one
-//! query), `finish_as_of_ns` at `t ∈ {k, k−100, floor}`, and `history_ns`.
+//! query), `finish_as_of_ns` at `t ∈ {k, k−min(100, k/3), floor}`, and
+//! `history_ns`.
 //! Sizes (`query_bytes`, `answer_bytes`, `hint_bytes`) are computed once
 //! via `rrpir_lwe::size`.
 //!
@@ -624,7 +625,15 @@ fn run<S: LweScheme>(cfg: &PaperConfig, cli: &Cli) -> Result<(), Box<dyn std::er
     oracle.sort_by_key(|(v, _)| *v);
 
     let t_k = k;
-    let t_k_minus_100 = k.saturating_sub(100);
+    // At paper scale (k in the hundreds/thousands) k/3 always
+    // exceeds 100, so this is exactly k-100, unchanged. At the dev preset's
+    // small default window (k=32 blocks) a literal k-100 would floor to 0
+    // and collide with t_floor (also 0, since this bench never prunes
+    // retention) -- three probes reporting the same number either means
+    // the middle probe cost the same as the floor, or that the collision
+    // hid it. Shrinking the offset to at most a third of the window keeps
+    // the three probes distinct whenever the window has room for them.
+    let t_k_minus_100 = k.saturating_sub(100.min(k / 3));
     let t_floor = *client.reach().start();
 
     let warmup = common.warmup;
