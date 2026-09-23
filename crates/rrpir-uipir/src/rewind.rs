@@ -26,18 +26,18 @@
 //! Both functions iterate [`Staleness::records`], which visits only
 //! nonzero entries, so the cost is exactly `|supp F|` (full) or the
 //! subset of it with the matching residue (restricted) multiply-adds —
-//! Proposition 4.6's bound. Neither validates its inputs: `qu`, `ans`,
-//! and `layout` all come from already-validated internal state (a
-//! [`Staleness`] only ever holds entries checked against the same
-//! deployment's layout at accumulation time — [`crate::Staleness::apply`]),
-//! so an out-of-range `row`/`col` here would be this crate's own bug, not
-//! caller input; debug assertions catch it in tests without costing a
-//! release-mode branch.
+//! Proposition 4.6's bound. `qu`, `ans`, and `layout` are public and this
+//! crate cannot otherwise guarantee they were derived from the same
+//! deployment as `f` (e.g. a client that queried before a row-capacity
+//! growth and finishes after one now has a `qu` shorter than the current
+//! `layout`), so both functions check `qu`'s and `ans`'s lengths and every
+//! `F` entry's `(record, cell)` against `layout` up front and return a
+//! typed error rather than indexing out of bounds.
 //!
 //! # Complexity
 //!
-//! [`rewind`]: `Θ(|supp F|)` multiply-adds in `Z_q`. [`rewind_restricted`]:
-//! `Θ(|supp F ∩ cols(i)|)`.
+//! [`rewind`]: `Θ(|supp F|)` multiply-adds in `Z_q`, plus `O(|supp F|)` to
+//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)`.
 //!
 //! # Related files
 //!
@@ -47,6 +47,7 @@
 //!   restricted) and `Client::query` (which decides which to use).
 //! - [`crate::server`] — `Server::answer_rewound` (server-side rewind).
 
+use crate::error::UipirError;
 use crate::staleness::Staleness;
 use rrpir_lwe::Layout;
 
@@ -62,32 +63,68 @@ use rrpir_lwe::Layout;
 /// - `f` — the staleness matrix to rewind by.
 /// - `ans` — the answer to correct in place, length `ω`.
 ///
-/// # Constraints
+/// # Errors
 ///
-/// Every `(record, cell)` in `f` must be within `layout`'s bounds (always
-/// true for an `F` built by [`crate::Staleness::apply`] against this same
-/// `layout`); debug-only indexing assertions catch a violation in tests.
-pub fn rewind(layout: &Layout, qu: &[u32], f: &Staleness, ans: &mut [u32]) -> usize {
-    debug_assert_eq!(
-        qu.len(),
-        layout.rows() as usize,
-        "rewind: qu sized for layout"
-    );
-    debug_assert_eq!(
-        ans.len(),
-        layout.cols() as usize,
-        "rewind: ans sized for layout"
-    );
+/// [`UipirError::LengthMismatch`] if `qu.len() != layout.rows()` or
+/// `ans.len() != layout.cols()` (e.g. a query issued before a
+/// row-capacity growth, finished after one); [`UipirError::RecordIndexOutOfRange`] /
+/// [`UipirError::CellIndexOutOfRange`] if `f` holds an entry outside
+/// `layout`'s current bounds. Every length check runs before any write,
+/// so a length-mismatch error leaves `ans` untouched; an out-of-range `F`
+/// entry is only ever reached after the two length checks already
+/// passed, but **`ans` may already have been partially updated by
+/// entries processed before the offending one** — on error, `ans` must
+/// be treated as corrupted and discarded, never reused.
+pub fn rewind(
+    layout: &Layout,
+    qu: &[u32],
+    f: &Staleness,
+    ans: &mut [u32],
+) -> Result<usize, UipirError> {
+    let rows = layout.rows() as usize;
+    let cols = layout.cols() as usize;
+    if qu.len() != rows {
+        return Err(UipirError::LengthMismatch {
+            what: "query",
+            expected: rows,
+            got: qu.len(),
+        });
+    }
+    if ans.len() != cols {
+        return Err(UipirError::LengthMismatch {
+            what: "answer",
+            expected: cols,
+            got: ans.len(),
+        });
+    }
     let mut multiply_adds = 0usize;
     for (record, cells) in f.records() {
+        if record >= layout.num_records() {
+            return Err(UipirError::RecordIndexOutOfRange {
+                index: record,
+                bound: layout.num_records(),
+            });
+        }
+        // Safe: `record < layout.num_records()` guarantees
+        // `layout.row(record) < layout.rows() == qu.len()` (Layout's own
+        // invariant, proved and tested in rrpir-lwe).
         let qu_row = qu[layout.row(record) as usize];
         for &(cell, delta) in cells {
+            if cell >= layout.record_cells() {
+                return Err(UipirError::CellIndexOutOfRange {
+                    index: cell,
+                    bound: layout.record_cells(),
+                });
+            }
+            // Safe: `record < num_records` and `cell < record_cells`
+            // guarantee `layout.col(record, cell) < layout.cols() ==
+            // ans.len()`.
             let col = layout.col(record, cell) as usize;
             ans[col] = ans[col].wrapping_sub(qu_row.wrapping_mul(delta as u32));
             multiply_adds += 1;
         }
     }
-    multiply_adds
+    Ok(multiply_adds)
 }
 
 /// The restricted twin of [`rewind`]: touches only records `j ≡ index
@@ -99,23 +136,35 @@ pub fn rewind(layout: &Layout, qu: &[u32], f: &Staleness, ans: &mut [u32]) -> us
 /// # Arguments
 ///
 /// Same as [`rewind`], plus `index` — the record about to be recovered.
+///
+/// # Errors
+///
+/// Same as [`rewind`] (the length checks do not depend on `index`, so a
+/// stale `qu`/`ans` is rejected identically); the same "`ans` may be
+/// partially updated on error" caveat applies.
 pub fn rewind_restricted(
     layout: &Layout,
     qu: &[u32],
     f: &Staleness,
     ans: &mut [u32],
     index: u32,
-) -> usize {
-    debug_assert_eq!(
-        qu.len(),
-        layout.rows() as usize,
-        "rewind: qu sized for layout"
-    );
-    debug_assert_eq!(
-        ans.len(),
-        layout.cols() as usize,
-        "rewind: ans sized for layout"
-    );
+) -> Result<usize, UipirError> {
+    let rows = layout.rows() as usize;
+    let cols = layout.cols() as usize;
+    if qu.len() != rows {
+        return Err(UipirError::LengthMismatch {
+            what: "query",
+            expected: rows,
+            got: qu.len(),
+        });
+    }
+    if ans.len() != cols {
+        return Err(UipirError::LengthMismatch {
+            what: "answer",
+            expected: cols,
+            got: ans.len(),
+        });
+    }
     let ell = layout.records_per_row();
     let residue = index % ell;
     let mut multiply_adds = 0usize;
@@ -123,14 +172,26 @@ pub fn rewind_restricted(
         if record % ell != residue {
             continue;
         }
+        if record >= layout.num_records() {
+            return Err(UipirError::RecordIndexOutOfRange {
+                index: record,
+                bound: layout.num_records(),
+            });
+        }
         let qu_row = qu[layout.row(record) as usize];
         for &(cell, delta) in cells {
+            if cell >= layout.record_cells() {
+                return Err(UipirError::CellIndexOutOfRange {
+                    index: cell,
+                    bound: layout.record_cells(),
+                });
+            }
             let col = layout.col(record, cell) as usize;
             ans[col] = ans[col].wrapping_sub(qu_row.wrapping_mul(delta as u32));
             multiply_adds += 1;
         }
     }
-    multiply_adds
+    Ok(multiply_adds)
 }
 
 #[cfg(test)]
@@ -169,7 +230,7 @@ mod tests {
 
         let qu = [10u32, 20, 30, 40];
         let mut ans = [100u32, 200, 300];
-        let ops = rewind(&layout, &qu, &f, &mut ans);
+        let ops = rewind(&layout, &qu, &f, &mut ans).unwrap();
         assert_eq!(ops, 1);
         // record 2 -> row 2, cell 1 -> col 1. ans[1] -= qu[2]*7 = 30*7=210.
         assert_eq!(ans, [100, 200u32.wrapping_sub(210), 300]);
@@ -221,12 +282,12 @@ mod tests {
 
         let qu = [1u32, 2, 3]; // rows = 3
         let mut full = [1000u32, 2000, 3000, 4000];
-        let full_ops = rewind(&layout, &qu, &f, &mut full);
+        let full_ops = rewind(&layout, &qu, &f, &mut full).unwrap();
         assert_eq!(full_ops, 5);
 
         let mut restricted = [1000u32, 2000, 3000, 4000];
         // index=0 -> residue 0 -> records 0 and 4 only (3 entries).
-        let restricted_ops = rewind_restricted(&layout, &qu, &f, &mut restricted, 0);
+        let restricted_ops = rewind_restricted(&layout, &qu, &f, &mut restricted, 0).unwrap();
         assert_eq!(restricted_ops, 3);
         assert_eq!(
             restricted[0..2],
@@ -237,5 +298,107 @@ mod tests {
         assert_eq!(restricted[3], 4000, "col 3 is outside cols(0): untouched");
         assert_ne!(restricted[2], full[2], "full rewind does touch col 2");
         assert_ne!(restricted[3], full[3], "full rewind does touch col 3");
+    }
+
+    #[test]
+    fn rewind_rejects_wrong_query_length() {
+        let layout = Layout::new(4, 3, 1).unwrap();
+        let f = Staleness::new();
+        let qu = [1u32, 2, 3]; // rows=4, so this is too short
+        let mut ans = [0u32; 3];
+        assert_eq!(
+            rewind(&layout, &qu, &f, &mut ans),
+            Err(UipirError::LengthMismatch {
+                what: "query",
+                expected: 4,
+                got: 3
+            })
+        );
+    }
+
+    #[test]
+    fn rewind_rejects_wrong_answer_length() {
+        let layout = Layout::new(4, 3, 1).unwrap();
+        let f = Staleness::new();
+        let qu = [1u32, 2, 3, 4];
+        let mut ans = [0u32; 2]; // cols=3, so this is too short
+        assert_eq!(
+            rewind(&layout, &qu, &f, &mut ans),
+            Err(UipirError::LengthMismatch {
+                what: "answer",
+                expected: 3,
+                got: 2
+            })
+        );
+    }
+
+    /// A staleness map built against a *larger* layout than the one
+    /// `rewind` is now called with (e.g. a query issued before a
+    /// row-capacity growth, then rewound against a shrunk-back-down test
+    /// layout) is rejected with a typed error instead of panicking.
+    #[test]
+    fn rewind_rejects_f_entry_outside_current_layout() {
+        let big_bounds = TranscriptBounds {
+            num_records: 8,
+            record_cells: 3,
+            plaintext_bits: 8,
+        };
+        let mut f = Staleness::new();
+        f.apply(
+            &Transcript::from_parts(
+                1,
+                vec![CellDelta {
+                    record: 6, // valid for the 8-record layout, not for the 4-record one below
+                    cell: 0,
+                    delta: 1,
+                }],
+            ),
+            &big_bounds,
+        )
+        .unwrap();
+
+        let small_layout = Layout::new(4, 3, 1).unwrap();
+        let qu = [1u32, 2, 3, 4];
+        let mut ans = [0u32; 3];
+        assert_eq!(
+            rewind(&small_layout, &qu, &f, &mut ans),
+            Err(UipirError::RecordIndexOutOfRange { index: 6, bound: 4 })
+        );
+
+        let mut ans2 = [0u32; 3];
+        assert_eq!(
+            rewind_restricted(&small_layout, &qu, &f, &mut ans2, 0),
+            Err(UipirError::RecordIndexOutOfRange { index: 6, bound: 4 })
+        );
+    }
+
+    #[test]
+    fn rewind_rejects_f_entry_with_cell_outside_current_layout() {
+        let bounds9 = TranscriptBounds {
+            num_records: 4,
+            record_cells: 9,
+            plaintext_bits: 8,
+        };
+        let mut f = Staleness::new();
+        f.apply(
+            &Transcript::from_parts(
+                1,
+                vec![CellDelta {
+                    record: 0,
+                    cell: 7, // valid for w=9, not for w=3 below
+                    delta: 1,
+                }],
+            ),
+            &bounds9,
+        )
+        .unwrap();
+
+        let narrow_layout = Layout::new(4, 3, 1).unwrap();
+        let qu = [1u32, 2, 3, 4];
+        let mut ans = [0u32; 3];
+        assert_eq!(
+            rewind(&narrow_layout, &qu, &f, &mut ans),
+            Err(UipirError::CellIndexOutOfRange { index: 7, bound: 3 })
+        );
     }
 }

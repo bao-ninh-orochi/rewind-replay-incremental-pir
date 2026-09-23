@@ -284,7 +284,9 @@ impl<S: LweScheme> Server<S> {
     /// # Errors
     ///
     /// [`UipirError::PinNotTracked`] if `pin` is not currently tracked;
-    /// otherwise as [`Server::answer`].
+    /// otherwise as [`Server::answer`], or a [`rewind`] error if `q`'s
+    /// length has drifted from this server's current layout (e.g. a row
+    /// growth between the query being issued and answered).
     pub fn answer_rewound(&self, q: &Query, pin: u32) -> Result<ServerAnswer, UipirError> {
         let staleness = self
             .pins
@@ -292,7 +294,7 @@ impl<S: LweScheme> Server<S> {
             .ok_or(UipirError::PinNotTracked { pin })?;
         let mut ans = answer(&self.db, q)?;
         let layout = self.params.layout();
-        rewind(&layout, q.as_slice(), staleness, ans.as_mut_slice());
+        rewind(&layout, q.as_slice(), staleness, ans.as_mut_slice())?;
         Ok(ServerAnswer {
             answer: ans,
             version: self.version,

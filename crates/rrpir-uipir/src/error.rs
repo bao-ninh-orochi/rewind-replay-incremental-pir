@@ -157,6 +157,20 @@ pub enum UipirError {
     /// canonical (the empty transcript has zero *groups*, not a group
     /// with zero cells).
     ZeroCellCount,
+    /// [`crate::Client::finish`]/`read_at_pin`/`finish_rewound`: `p` is a
+    /// precomputed-query [`crate::Pending`] that was issued at a pin the
+    /// client has since moved away from (`move_pin_by_patch` or
+    /// `move_pin_by_download`). Its cached decode material (`c = s·H`)
+    /// was computed against the *old* hint; finishing it against the
+    /// current one would silently decode garbage rather than error. A
+    /// fresh (non-precomputed) `Pending` is never affected by this and
+    /// always decodes correctly across a pin move.
+    PreparedQueryStale {
+        /// The pin the client had when `p` was issued.
+        issued_at_pin: u32,
+        /// The client's pin now.
+        current_pin: u32,
+    },
     /// Wraps an error from the underlying `rrpir-lwe` operation this
     /// crate delegated to (e.g. [`crate::Server::apply_batch`]'s
     /// hint-service patch, [`crate::Client::move_pin_by_patch`]'s
@@ -220,6 +234,13 @@ impl fmt::Display for UipirError {
             Self::UnexpectedEof => write!(f, "unexpected end of transcript bytes"),
             Self::TrailingBytes => write!(f, "trailing bytes after transcript"),
             Self::ZeroCellCount => write!(f, "record group has a zero cell_count"),
+            Self::PreparedQueryStale {
+                issued_at_pin,
+                current_pin,
+            } => write!(
+                f,
+                "prepared query issued at pin {issued_at_pin} is stale: current pin is {current_pin}"
+            ),
             Self::Lwe(e) => write!(f, "{e}"),
         }
     }
@@ -271,6 +292,10 @@ mod tests {
             UipirError::UnexpectedEof,
             UipirError::TrailingBytes,
             UipirError::ZeroCellCount,
+            UipirError::PreparedQueryStale {
+                issued_at_pin: 0,
+                current_pin: 3,
+            },
             UipirError::Lwe(rrpir_lwe::LweError::ZeroLweDim),
         ];
         let mut seen = std::collections::HashSet::new();

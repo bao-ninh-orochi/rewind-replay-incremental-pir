@@ -99,11 +99,12 @@ proptest! {
         let layout = rrpir_lwe::Layout::new(NUM_RECORDS, RECORD_CELLS, 1).unwrap();
         let qu = vec![1u32; layout.rows() as usize];
         let mut ans = vec![0u32; layout.cols() as usize];
-        let ops = rewind(&layout, &qu, &staleness, &mut ans);
+        let ops = rewind(&layout, &qu, &staleness, &mut ans).unwrap();
         prop_assert_eq!(ops, staleness.support());
 
         let mut ans_restricted = vec![0u32; layout.cols() as usize];
-        let restricted_ops = rewind_restricted(&layout, &qu, &staleness, &mut ans_restricted, target);
+        let restricted_ops =
+            rewind_restricted(&layout, &qu, &staleness, &mut ans_restricted, target).unwrap();
         prop_assert!(restricted_ops <= ops);
     }
 

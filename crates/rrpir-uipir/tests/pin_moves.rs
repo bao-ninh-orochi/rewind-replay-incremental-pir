@@ -2,7 +2,10 @@
 //! the current database bit for bit; downloading a fresh hint decodes;
 //! precomputed query pairs survive `Rewind` untouched and are repaired
 //! (not invalidated) by a patch move; queries keep working after every
-//! kind of move, including a row-capacity growth.
+//! kind of move, including a row-capacity growth; and a precomputed pair
+//! already issued as a `Pending` when the pin moves is rejected rather
+//! than silently decoding garbage, while a fresh (non-precomputed)
+//! `Pending` is unaffected either way.
 
 mod common;
 
@@ -10,7 +13,7 @@ use common::{Oracle, random_records};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rrpir_lwe::{Database, Frodo, Layout, LweConfig, expand_public_matrix, setup};
-use rrpir_uipir::{Client, Server, Update};
+use rrpir_uipir::{Client, Server, UipirError, Update};
 
 const NUM_RECORDS: u32 = 8;
 const RECORD_CELLS: u32 = 3;
@@ -246,4 +249,103 @@ fn queries_continue_after_every_kind_of_move() {
     let trans = server.apply_batch(&batch).unwrap();
     client.apply_transcript(&trans).unwrap();
     check(&server, &mut client, &oracle, &mut rng, new_index);
+}
+
+/// Move `client`'s pin either by patch or by download, whichever `server`
+/// is currently caught up to.
+fn move_pin(server: &Server<Frodo>, client: &mut Client<Frodo>, by_download: bool) {
+    if by_download {
+        let (hint, version) = server.current_hint().unwrap();
+        let hint = hint.clone();
+        client.move_pin_by_download(hint, version).unwrap();
+    } else {
+        client.move_pin_by_patch().unwrap();
+    }
+}
+
+/// A `Pending` built from a queued prepared pair is issued at the
+/// client's pin at that moment. If the pin moves (by either kind of
+/// move) before that `Pending` is finished, its cached decode material
+/// (`c = s·H_old`) no longer matches the client's hint, and every
+/// finishing method must reject it rather than silently decode garbage.
+#[test]
+fn prepared_query_in_flight_across_pin_move_is_rejected() {
+    for by_download in [false, true] {
+        let (mut server, public, _initial) = fresh_deployment();
+        let matrix = expand_public_matrix::<Frodo>(&public.params);
+        server.enable_hint_service(matrix, public.hint.clone());
+        let mut client = Client::<Frodo>::new(&public, 0);
+        let mut rng = ChaCha20Rng::from_seed([0x51u8; 32]);
+
+        client.prepare(1, &mut rng);
+        let target = 2u32;
+        // Consumes the queued prepared pair; issued while pin == 0.
+        let pending = client.query(target, &mut rng).unwrap();
+        assert_eq!(client.pin(), 0);
+
+        let batch = [Update {
+            index: target,
+            value: vec![11u32, 12, 13],
+        }];
+        let trans = server.apply_batch(&batch).unwrap();
+        client.apply_transcript(&trans).unwrap();
+        move_pin(&server, &mut client, by_download);
+        assert_ne!(
+            client.pin(),
+            0,
+            "by_download={by_download}: the pin must actually have moved"
+        );
+
+        let answer = server.answer(pending.query()).unwrap();
+        let want = UipirError::PreparedQueryStale {
+            issued_at_pin: 0,
+            current_pin: client.pin(),
+        };
+        assert_eq!(
+            client.read_at_pin(&pending, &answer).unwrap_err(),
+            want,
+            "by_download={by_download}"
+        );
+        assert_eq!(
+            client.finish(&pending, &answer).unwrap_err(),
+            want,
+            "by_download={by_download}"
+        );
+        assert_eq!(
+            client.finish_rewound(&pending, &answer).unwrap_err(),
+            want,
+            "by_download={by_download}"
+        );
+    }
+}
+
+/// A fresh (non-precomputed) `Pending` carries no hint-derived material,
+/// so it is unaffected by a pin move that happens while it is in flight
+/// and still decodes to `DB_k[i]`, for either kind of move.
+#[test]
+fn fresh_query_in_flight_across_pin_move_still_decodes() {
+    for by_download in [false, true] {
+        let (mut server, public, initial) = fresh_deployment();
+        let matrix = expand_public_matrix::<Frodo>(&public.params);
+        server.enable_hint_service(matrix, public.hint.clone());
+        let mut oracle = Oracle::new(&initial, NUM_RECORDS, RECORD_CELLS);
+        let mut client = Client::<Frodo>::new(&public, 0);
+        let mut rng = ChaCha20Rng::from_seed([0x52u8; 32]);
+
+        let target = 2u32;
+        let pending = client.query(target, &mut rng).unwrap(); // fresh: no prepared pair queued
+
+        let batch = [Update {
+            index: target,
+            value: vec![21u32, 22, 23],
+        }];
+        oracle.apply(&batch);
+        let trans = server.apply_batch(&batch).unwrap();
+        client.apply_transcript(&trans).unwrap();
+        move_pin(&server, &mut client, by_download);
+
+        let answer = server.answer(pending.query()).unwrap();
+        let got = client.finish(&pending, &answer).unwrap();
+        assert_eq!(got, oracle.get(target), "by_download={by_download}");
+    }
 }

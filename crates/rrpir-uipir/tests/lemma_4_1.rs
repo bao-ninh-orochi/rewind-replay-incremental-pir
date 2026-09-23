@@ -94,7 +94,7 @@ proptest! {
             let expected_at_original = qu_dot_d(qu_here, &original_cells, cols);
 
             let mut ans = ans_at_current.clone();
-            rewind(&layout, qu_here, &staleness, &mut ans);
+            rewind(&layout, qu_here, &staleness, &mut ans).unwrap();
             prop_assert_eq!(ans, expected_at_original, "records_per_row={}", records_per_row);
         }
     }
@@ -119,10 +119,10 @@ proptest! {
         let qu = &qu[..rows];
 
         let mut full = qu_dot_d(qu, &current_cells, cols);
-        rewind(&layout, qu, &staleness, &mut full);
+        rewind(&layout, qu, &staleness, &mut full).unwrap();
 
         let mut restricted = qu_dot_d(qu, &current_cells, cols);
-        rewind_restricted(&layout, qu, &staleness, &mut restricted, target);
+        rewind_restricted(&layout, qu, &staleness, &mut restricted, target).unwrap();
 
         let record_cols = layout.record_cols(target);
         let range = record_cols.start as usize..record_cols.end as usize;

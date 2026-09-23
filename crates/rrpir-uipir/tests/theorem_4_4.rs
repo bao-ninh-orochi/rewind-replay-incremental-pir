@@ -55,7 +55,8 @@ fn rewound_answer_equals_answer_at_pin_bit_for_bit() {
                 q.as_slice(),
                 &staleness,
                 server_ans.answer.as_mut_slice(),
-            );
+            )
+            .unwrap();
 
             // Reference: a completely independent Database built fresh
             // from the *original* records, answered with the same qu.
@@ -140,7 +141,8 @@ fn decoding_fails_iff_base_fails_at_pin() {
             q.as_slice(),
             &staleness,
             server_ans.answer.as_mut_slice(),
-        );
+        )
+        .unwrap();
         let uipir_recovered_at_pin =
             recover(&public.params, &public.hint, &st, &server_ans.answer).unwrap();
         let uipir_ok = uipir_recovered_at_pin == d0_target;
@@ -233,7 +235,8 @@ fn adversarial_mutations_after_seeing_the_query() {
         q_adv.as_slice(),
         &staleness,
         adv_ans.answer.as_mut_slice(),
-    );
+    )
+    .unwrap();
     let adv_recovered_at_pin = recover(
         &public_adv.params,
         &public_adv.hint,

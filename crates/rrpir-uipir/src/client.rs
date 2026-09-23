@@ -83,10 +83,22 @@ enum PendingSecret {
 /// the secret state must never leak, and the target index (also secret:
 /// revealing it defeats the point of a PIR query) is exposed only via
 /// [`Pending::index`] for the crate's own [`Client`] methods to consult.
+///
+/// `pin` is the client's pin *at the moment this `Pending` was issued*.
+/// A precomputed (`Prepared`) pair caches decode material tied to the
+/// hint that was current then (`c = s·H`); if the client moves its pin
+/// before this `Pending` is finished, that cached material no longer
+/// matches `self.hint`, and finishing against the new pin would silently
+/// decode garbage (a leftover `s·A·F_old` term, the same shape of
+/// corruption Remark 4.2 warns about) rather than erroring. A `Fresh`
+/// pair carries no hint-derived material — its `recover` call always
+/// reads `self.hint` directly — so it is unaffected by a pin move and
+/// `pin` is not checked for it.
 pub struct Pending {
     query: Query,
     secret: PendingSecret,
     index: u32,
+    pin: u32,
 }
 
 impl Pending {
@@ -193,6 +205,7 @@ impl<S: LweScheme> Client<S> {
                 query,
                 secret: PendingSecret::Prepared(state),
                 index,
+                pin: self.pin,
             })
         } else {
             let (query, state) = lwe_query::<S, R>(&self.params, &self.matrix, index, rng)?;
@@ -200,8 +213,23 @@ impl<S: LweScheme> Client<S> {
                 query,
                 secret: PendingSecret::Fresh(state),
                 index,
+                pin: self.pin,
             })
         }
+    }
+
+    /// Reject a [`Pending`] built from a precomputed pair whose cached
+    /// decode material was computed against a hint this client no longer
+    /// holds (a pin move happened while it was in flight). A `Fresh`
+    /// `Pending` is never rejected here — see [`Pending`]'s doc comment.
+    fn check_prepared_freshness(&self, p: &Pending) -> Result<(), UipirError> {
+        if matches!(p.secret, PendingSecret::Prepared(_)) && p.pin != self.pin {
+            return Err(UipirError::PreparedQueryStale {
+                issued_at_pin: p.pin,
+                current_pin: self.pin,
+            });
+        }
+        Ok(())
     }
 
     /// Check an answer's version and length before it is used by
@@ -243,10 +271,15 @@ impl<S: LweScheme> Client<S> {
     ///
     /// # Errors
     ///
+    /// [`UipirError::PreparedQueryStale`] if `p` is a precomputed pair
+    /// issued before the client's most recent pin move (see [`Pending`]);
     /// [`UipirError::VersionMismatch`] if `a.version != self.version()`;
-    /// [`UipirError::LengthMismatch`] if `a`'s answer is not `ω` cells;
-    /// otherwise any [`rrpir_lwe::recover`]/`recover_prepared` error.
+    /// [`UipirError::LengthMismatch`] if `a`'s answer is not `ω` cells, or
+    /// `p`'s query no longer matches this client's layout (e.g. a row
+    /// growth between `query` and `finish`); otherwise any
+    /// [`rrpir_lwe::recover`]/`recover_prepared` error.
     pub fn read_at_pin(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
+        self.check_prepared_freshness(p)?;
         self.check_answer(a)?;
         let mut ans = a.answer.clone();
         let layout = self.params.layout();
@@ -256,7 +289,7 @@ impl<S: LweScheme> Client<S> {
             &self.staleness,
             ans.as_mut_slice(),
             p.index,
-        );
+        )?;
         self.recover_pending(p, &ans)
     }
 
@@ -284,6 +317,7 @@ impl<S: LweScheme> Client<S> {
     ///
     /// As [`Client::read_at_pin`].
     pub fn finish_rewound(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
+        self.check_prepared_freshness(p)?;
         self.check_answer(a)?;
         let v = self.recover_pending(p, &a.answer)?;
         Ok(replay(
