@@ -25,6 +25,21 @@
 //! -- see "Scale" below) both give the same 22 cells/slot and the same
 //! `2^-64` collision bound.
 //!
+//! # Balance model
+//!
+//! The mainnet trace carries per-block operation *counts* only, never
+//! real balances or per-account deltas, so every insert/update balance
+//! this bench replays comes from
+//! `rrpir_keyword::workload::BalanceModel` -- a fresh, roughly-log-uniform
+//! balance on insert, and a small, log-uniform-magnitude, signed delta on
+//! update (a real balance change is a transfer or a gas fee relative to
+//! an account's total, not an unrelated fresh number), calibrated so this
+//! bench's own measured entries/bytes per block are the right order of
+//! magnitude next to the deployment's own `touched_cells`/`delta_bytes`
+//! -- see that type's own module docs for the model and the calibration
+//! run. The `balance_model` column of both CSVs records exactly which
+//! parameters produced a given row.
+//!
 //! # Scale
 //!
 //! The deployment's own store holds `2.05e8` accounts in `2^28` slots (a
@@ -235,7 +250,7 @@ const COMMON_HEADER: &[&str] = &[
 
 #[rustfmt::skip]
 const BLOCKS_HEADER: &[&str] = &[
-    "store_slots", "fill_fraction", "mainnet_block", "version",
+    "store_slots", "fill_fraction", "balance_model", "mainnet_block", "version",
     "inserts", "updates", "deletes",
     "entries", "codec_bytes", "fixed_width_bytes",
     "touched_cells_cans", "delta_bytes_cans",
@@ -244,7 +259,7 @@ const BLOCKS_HEADER: &[&str] = &[
 
 #[rustfmt::skip]
 const SUMMARY_HEADER: &[&str] = &[
-    "store_slots", "scaled_from_slots", "fill_fraction", "blocks_replayed",
+    "store_slots", "scaled_from_slots", "fill_fraction", "balance_model", "blocks_replayed",
     "mean_entries_per_block", "mean_codec_bytes_per_block", "mean_fixed_width_bytes_per_block",
     "mean_touched_cells_cans_per_block", "mean_delta_bytes_cans_per_block",
     "entries_ratio_vs_cans", "bytes_ratio_vs_cans",
@@ -431,6 +446,11 @@ fn run<S: LweScheme>(cfg: &PaperConfig, cli: &Cli) -> Result<(), Box<dyn std::er
 
     let mut rng = seeded_rng(common.seed);
     let mut generator = WorkloadGenerator::new();
+    let model = generator.balance_model();
+    let balance_model_desc = format!(
+        "insert_2^{}-2^{}_delta_2^{}-2^{}",
+        model.insert_exp_low, model.insert_exp_high, model.delta_exp_low, model.delta_exp_high
+    );
     let seed_ops = generator.seed(fill_count, &mut rng);
     let pairs: Vec<(Vec<u8>, Vec<u8>)> = seed_ops
         .iter()
@@ -556,6 +576,7 @@ fn run<S: LweScheme>(cfg: &PaperConfig, cli: &Cli) -> Result<(), Box<dyn std::er
         let mut row = common_prefix::<S>(layout, seg_config, common, &meta);
         row.push(slots.to_string());
         row.push(fill_fraction.to_string());
+        row.push(balance_model_desc.clone());
         row.push(cmp.block.to_string());
         row.push(version.to_string());
         row.push(counts.inserts.to_string());
@@ -687,6 +708,7 @@ fn run<S: LweScheme>(cfg: &PaperConfig, cli: &Cli) -> Result<(), Box<dyn std::er
     row.push(slots.to_string());
     row.push((DEPLOYMENT_SLOTS as u64).to_string());
     row.push(fill_fraction.to_string());
+    row.push(balance_model_desc.clone());
     row.push(blocks_to_replay.to_string());
     row.push(mean_entries.to_string());
     row.push(mean_codec_bytes.to_string());
