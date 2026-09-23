@@ -38,6 +38,20 @@
 //!   post-block live map (which already reflects every op in the block,
 //!   including the one that overflowed the old store) — see
 //!   `KeywordServer::rebuild`.
+//! - **A rebuild is staged entirely in locals and committed only on
+//!   success.** `apply_block`'s pass 2 has already mutated `self.store`
+//!   (partially, up to the op that overflowed it) by the time `rebuild`
+//!   runs, so there is no clean pre-block state to fall back to if the
+//!   rebuild itself fails — `rebuild` therefore never assigns to `self`
+//!   until it has a fully-built replacement store and segment set in
+//!   hand. A `TableFull` while repopulating the new store retries at the
+//!   next doubling, up to [`MAX_REBUILD_ATTEMPTS`] times; any other error,
+//!   or exhausting every attempt, is unrecoverable (the tainted old store
+//!   is the only state left, and it disagrees with `self.live`), so the
+//!   server is marked poisoned and every later [`KeywordServer::apply_block`]/
+//!   [`KeywordServer::answer`] call returns [`KeywordError::ServerPoisoned`]
+//!   instead of risking silently-wrong answers or a panic on the drifted
+//!   state.
 //!
 //! # Related files
 //!
@@ -90,9 +104,23 @@ pub(crate) fn derive_pb<S: LweScheme>(
     Ok((pb, layout))
 }
 
+/// How many successive doublings `KeywordServer::rebuild` tries before
+/// giving up and poisoning the server. Only a `TableFull` while
+/// repopulating the new store is retried at the next doubling; every other
+/// failure (filter-term/noise budget/shape) cannot be fixed by a further
+/// doubling (see `crate::config`'s module docs and `derive_pb`'s own
+/// monotonicity) and poisons immediately instead of spending more attempts
+/// on it.
+pub const MAX_REBUILD_ATTEMPTS: u32 = 4;
+
 /// The per-segment state `build_segments` produces: one live server and
 /// one wire-shippable setup bundle per segment, in segment order.
 type Segments<S> = (Vec<Server<S>>, Vec<SetupPublic<S>>);
+
+/// A fully-built replacement for a `KeywordServer`'s store and segments —
+/// [`KeywordServer::attempt_rebuild`]'s success value, committed to `self`
+/// only by its caller.
+type RebuiltState<C, S> = (CuckooKVStore<C>, Segments<S>);
 
 /// Run `rrpir_lwe::setup` once per segment over `store`'s current cells,
 /// with a fresh seed each (never shared across segments), at `version`.
@@ -158,6 +186,11 @@ pub struct KeywordServer<C: KeywordScheme, S: LweScheme> {
     live: BTreeMap<Vec<u8>, Vec<u8>>,
     version: u32,
     epoch: u32,
+    /// Set once a rebuild fails unrecoverably (see the module docs).
+    /// `apply_block`/`answer` refuse with [`KeywordError::ServerPoisoned`]
+    /// while this is set; there is no path back from it short of
+    /// discarding this server for a fresh one.
+    poisoned: bool,
 }
 
 impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
@@ -231,9 +264,20 @@ impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
                 live,
                 version: 0,
                 epoch: 0,
+                poisoned: false,
             },
             public,
         ))
+    }
+
+    /// [`KeywordError::ServerPoisoned`] if a previous rebuild failed
+    /// unrecoverably; `Ok(())` otherwise. The first check in every method
+    /// that reads or writes server state.
+    fn check_poisoned(&self) -> Result<(), KeywordError> {
+        if self.poisoned {
+            return Err(KeywordError::ServerPoisoned);
+        }
+        Ok(())
     }
 
     /// Apply one block of keyword operations (paper §7's mutation phase).
@@ -246,20 +290,24 @@ impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
     ///
     /// # Errors
     ///
-    /// [`KeywordError::KeyAlreadyExists`] if some `Insert` names a key
-    /// already live at that point in the batch;
+    /// [`KeywordError::ServerPoisoned`] if an earlier rebuild already
+    /// failed unrecoverably; [`KeywordError::KeyAlreadyExists`] if some
+    /// `Insert` names a key already live at that point in the batch;
     /// [`KeywordError::KeyNotFound`] if some `Update`/`Delete` names a key
     /// not live at that point; [`KeywordError::ValueLengthMismatch`] if
     /// some value's length is wrong; [`KeywordError::RebuildStillFull`] if
-    /// a rebuild at twice the buckets still cannot hold the post-block
-    /// live map; otherwise a wrapped [`rrpir_uipir::UipirError`] from a
-    /// segment's `apply_batch` (unreachable in practice, since every
-    /// `Update` this method builds is shape-correct by construction).
+    /// a rebuild still cannot hold the post-block live map after
+    /// [`MAX_REBUILD_ATTEMPTS`] doublings (this also poisons the server —
+    /// see the module docs); otherwise a wrapped
+    /// [`rrpir_uipir::UipirError`] from a segment's `apply_batch`
+    /// (unreachable in practice, since every `Update` this method builds
+    /// is shape-correct by construction).
     pub fn apply_block<R: CryptoRng + ?Sized>(
         &mut self,
         ops: &[KeywordOp],
         rng: &mut R,
     ) -> Result<KeywordItem<S>, KeywordError> {
+        self.check_poisoned()?;
         let value_len = self.store.value_size_in_bytes();
 
         // Pass 1: validate every op in order against an overlay of the
@@ -374,33 +422,105 @@ impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
         })
     }
 
-    /// Rebuild the filter at twice the buckets from `new_live` (paper §7,
-    /// "Rebuilds"): re-derive `plaintext_bits`/`Layout`, build a fresh
-    /// store, insert every key of `new_live`, `Setup` every segment fresh
-    /// at version `k+1` with a new seed each, and bump the epoch.
+    /// Rebuild the filter from `new_live` (paper §7, "Rebuilds"), doubling
+    /// the bucket count on each attempt: re-derive `plaintext_bits`/
+    /// `Layout`, build a fresh store, insert every key of `new_live`,
+    /// `Setup` every segment fresh at version `k+1` with a new seed each,
+    /// and bump the epoch. Every attempt is staged in
+    /// [`KeywordServer::attempt_rebuild`], touching no field of `self`, so
+    /// a failed attempt (or all [`MAX_REBUILD_ATTEMPTS`] of them) leaves
+    /// nothing further to undo — `self` is only ever written by the single
+    /// assignment below, once a full replacement is already in hand.
+    ///
+    /// # Errors
+    ///
+    /// [`KeywordError::RebuildStillFull`] if every doubling attempt still
+    /// overflows; otherwise whatever [`KeywordServer::attempt_rebuild`]
+    /// returned on its last (non-retriable) failure. Either way, `self` is
+    /// left [`KeywordError::ServerPoisoned`] for every later call — see
+    /// the module docs for why no attempt here can safely roll back to a
+    /// clean pre-block state.
     fn rebuild<R: CryptoRng + ?Sized>(
         &mut self,
         new_live: BTreeMap<Vec<u8>, Vec<u8>>,
         rng: &mut R,
     ) -> Result<KeywordItem<S>, KeywordError> {
         let arity = C::ARITY;
-        self.config.num_buckets *= 2;
-        // Documented no-op (see crate::config's module docs): the filter
-        // term does not depend on num_buckets, so this cannot newly fail
-        // if the original config passed — kept for fidelity to the paper's
-        // rebuild sequencing and as a guard should the formula ever change.
-        self.config.validate(arity)?;
-        let (pb, layout) = derive_pb::<S>(&self.config, arity)?;
+        let mut num_buckets = self.config.num_buckets;
+
+        for _ in 0..MAX_REBUILD_ATTEMPTS {
+            num_buckets = num_buckets.saturating_mul(2);
+            let mut candidate_config = self.config;
+            candidate_config.num_buckets = num_buckets;
+
+            match self.attempt_rebuild::<R>(&candidate_config, &new_live, arity, rng) {
+                Ok((store, (segments, publics))) => {
+                    let new_version = self.version + 1;
+                    self.config = candidate_config;
+                    self.store = store;
+                    self.segments = segments;
+                    self.live = new_live;
+                    self.version = new_version;
+                    self.epoch += 1;
+                    return Ok(KeywordItem::Rebuild {
+                        version: self.version,
+                        epoch: self.epoch,
+                        public: KeywordPublic {
+                            cuckoo: self.store.params(),
+                            segments: publics,
+                        },
+                    });
+                }
+                Err(KeywordError::RebuildStillFull) => continue,
+                Err(other) => {
+                    self.poisoned = true;
+                    return Err(other);
+                }
+            }
+        }
+        self.poisoned = true;
+        Err(KeywordError::RebuildStillFull)
+    }
+
+    /// One rebuild attempt at `candidate_config`'s (already-doubled)
+    /// `num_buckets`: validate, derive `pb`/`Layout`, build a fresh store,
+    /// repopulate it from `new_live`, and `Setup` every segment — all in
+    /// locals, so `self` is never touched regardless of outcome (see
+    /// [`KeywordServer::rebuild`]'s doc comment).
+    ///
+    /// # Errors
+    ///
+    /// [`KeywordError::RebuildStillFull`] if `new_live` does not fit at
+    /// this attempt's `num_buckets` (the caller decides whether to retry
+    /// at the next doubling); [`KeywordError::FilterTermExceedsBudget`]/
+    /// [`KeywordError::NoFeasiblePlaintextBits`]/a wrapped shape error
+    /// otherwise (none of which a further doubling can fix — see
+    /// `crate::config`'s module docs — so the caller poisons on these
+    /// instead of retrying).
+    fn attempt_rebuild<R: CryptoRng + ?Sized>(
+        &self,
+        candidate_config: &KeywordConfig,
+        new_live: &BTreeMap<Vec<u8>, Vec<u8>>,
+        arity: u32,
+        rng: &mut R,
+    ) -> Result<RebuiltState<C, S>, KeywordError> {
+        // Documented no-op today (see crate::config's module docs: the
+        // filter term does not depend on num_buckets, so this cannot newly
+        // fail if the original config passed) — kept for fidelity to the
+        // paper's rebuild sequencing and as a guard should the formula
+        // ever change.
+        candidate_config.validate(arity)?;
+        let (pb, layout) = derive_pb::<S>(candidate_config, arity)?;
 
         let mut store = C::new_store(
-            self.config.num_buckets,
-            self.config.bucket_size,
-            self.config.fingerprint_bits,
-            self.config.value_bits,
+            candidate_config.num_buckets,
+            candidate_config.bucket_size,
+            candidate_config.fingerprint_bits,
+            candidate_config.value_bits,
             pb,
         )?;
         store.enable_mutation_log();
-        for (key, value) in &new_live {
+        for (key, value) in new_live {
             store.insert(key, value).map_err(|e| match e {
                 CuckooError::TableFull => KeywordError::RebuildStillFull,
                 other => KeywordError::from(other),
@@ -409,23 +529,16 @@ impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
         let _ = store.drain_mutations();
 
         let new_version = self.version + 1;
-        let (segments, publics) =
-            build_segments::<C, S, R>(&store, &self.config, arity, layout, pb, new_version, rng)?;
-
-        self.store = store;
-        self.segments = segments;
-        self.live = new_live;
-        self.version = new_version;
-        self.epoch += 1;
-
-        Ok(KeywordItem::Rebuild {
-            version: self.version,
-            epoch: self.epoch,
-            public: KeywordPublic {
-                cuckoo: self.store.params(),
-                segments: publics,
-            },
-        })
+        let segments = build_segments::<C, S, R>(
+            &store,
+            candidate_config,
+            arity,
+            layout,
+            pb,
+            new_version,
+            rng,
+        )?;
+        Ok((store, segments))
     }
 
     /// Answer a [`KeywordQuery`]: one [`rrpir_uipir::Server::answer`] call
@@ -433,10 +546,12 @@ impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
     ///
     /// # Errors
     ///
-    /// [`KeywordError::ArityMismatch`] if `q.queries.len()` does not equal
-    /// this deployment's arity; otherwise a wrapped
-    /// [`rrpir_uipir::UipirError`] from some segment's `answer`.
+    /// [`KeywordError::ServerPoisoned`] if an earlier rebuild already
+    /// failed unrecoverably; [`KeywordError::ArityMismatch`] if
+    /// `q.queries.len()` does not equal this deployment's arity; otherwise
+    /// a wrapped [`rrpir_uipir::UipirError`] from some segment's `answer`.
     pub fn answer(&self, q: &KeywordQuery) -> Result<KeywordAnswer, KeywordError> {
+        self.check_poisoned()?;
         if q.queries.len() != self.segments.len() {
             return Err(KeywordError::ArityMismatch {
                 expected: self.segments.len(),
@@ -481,5 +596,12 @@ impl<C: KeywordScheme, S: LweScheme> KeywordServer<C, S> {
     /// Whether no key is currently live.
     pub fn is_empty(&self) -> bool {
         self.live.is_empty()
+    }
+
+    /// Whether an earlier rebuild failed unrecoverably — once `true`,
+    /// every [`KeywordServer::apply_block`]/[`KeywordServer::answer`] call
+    /// returns [`KeywordError::ServerPoisoned`] (see the module docs).
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 }

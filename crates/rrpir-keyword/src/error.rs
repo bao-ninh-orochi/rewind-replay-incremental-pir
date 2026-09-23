@@ -69,10 +69,24 @@ pub enum KeywordError {
         /// Length actually supplied.
         got: usize,
     },
-    /// A rebuild at twice the buckets still could not hold the post-block
-    /// live map (the plan doubles once; a second `TableFull` is reported
-    /// rather than retried in a loop).
+    /// A rebuild still could not hold the post-block live map after
+    /// [`crate::server::MAX_REBUILD_ATTEMPTS`] successive doublings. The
+    /// server that returned this is now [`KeywordError::ServerPoisoned`]
+    /// for every later call — see that variant.
     RebuildStillFull,
+    /// A [`crate::KeywordServer`] hit an unrecoverable error partway
+    /// through a rebuild (after already discarding part of its old store
+    /// in `apply_block`'s pass 2, so there is no consistent state left to
+    /// serve from) and is refusing every further call. The only way
+    /// forward is a fresh deployment.
+    ServerPoisoned,
+    /// A [`crate::KeywordClient`] rejected a `Block`'s transcript for one
+    /// segment after one or more *other* segments in the same call had
+    /// already accepted theirs — the segments can no longer be trusted to
+    /// share one version, so this client refuses every further call until
+    /// it is replaced by a fresh [`crate::KeywordItem::Rebuild`] (the only
+    /// item that does not require the segments to already agree).
+    ClientDesynchronized,
     /// A [`crate::KeywordQuery`]/[`crate::KeywordAnswer`]/
     /// [`crate::KeywordItem::Block`]'s per-segment vector length does not
     /// match this deployment's arity `d`.
@@ -152,8 +166,16 @@ impl fmt::Display for KeywordError {
                 "value has the wrong length: expected {expected} bytes, got {got}"
             ),
             Self::RebuildStillFull => {
-                write!(f, "a rebuild at twice the buckets is still full")
+                write!(f, "a rebuild is still full after every doubling attempt")
             }
+            Self::ServerPoisoned => write!(
+                f,
+                "this server hit an unrecoverable rebuild error and is refusing further calls"
+            ),
+            Self::ClientDesynchronized => write!(
+                f,
+                "this client's segments desynchronized and are refusing further calls until rejoined"
+            ),
             Self::ArityMismatch { expected, got } => write!(
                 f,
                 "expected {expected} segments (this deployment's arity), got {got}"
@@ -192,6 +214,8 @@ mod tests {
                 got: 10,
             },
             KeywordError::RebuildStillFull,
+            KeywordError::ServerPoisoned,
+            KeywordError::ClientDesynchronized,
             KeywordError::ArityMismatch {
                 expected: 2,
                 got: 3,
