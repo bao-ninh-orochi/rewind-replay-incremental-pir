@@ -155,9 +155,8 @@ its hint and `F`, the client stores the archive.
 
 **Enforced by**: `TimeTravelClient<C: IndexReader>`, generic over the
 small `IndexReader` trait so this applies uniformly to `rrpir-uipir`'s
-construction (this crate's own tests) and to any future incremental
-client over §5 that implements the trait — never special-cased to one
-concrete `C`.
+construction (§4) and to `rrpir-iipir::IncClient` (§5) over it — never
+special-cased to one concrete `C`.
 
 **Tested by, clause by clause**:
 
@@ -178,6 +177,49 @@ concrete `C`.
   immediately, then reverting the flip.
 - Index and version privacy (structural precondition): `tests/independence.rs::query_independent_of_target_version`.
 - Efficiency (one query, one answer, for every retained version): `tests/history.rs::one_query_reads_every_version`.
+- Over the IIPIR (§5), the same claim in full:
+  `tests/over_iipir.rs::theorem_6_1_over_iipir_every_version` (`⊥`
+  decoding at every version, inserts/deletes/re-inserts into freed slots,
+  a reference model storing every version's full `Vec<Option<record>>`,
+  both schemes, toy `n`, plus a deployed-`n` twin) and its two mid-window
+  structural cases, `resize_inside_window` (Proposition 5.2: the pin
+  becomes the resize's version, `Rewind` uses the new layout, `Replay`
+  still uses the archive) and `growth_inside_window` (Remark 5.3: the
+  hint and pin are untouched by the growth). See "Over the IIPIR" below.
+
+## Over the IIPIR (§5)
+
+Theorem 6.1 names the incremental construction explicitly ("the
+construction of §4, or the IIPIR of §5 over it"), and nothing in this
+crate is specialised to notice which one `C` is: `rrpir_iipir::IncClient<S>`
+implements `IndexReader` with `Record = Option<Vec<u32>>`, decoding the
+all-zero record to `⊥` exactly where `rrpir-uipir::Client` is the
+identity (`crates/rrpir-iipir/src/lib.rs::decode_bottom`) — so
+`finish_as_of`/`history` decode `⊥` correctly at every retained version,
+not only at `cur`, with no code here aware that `⊥` exists. A `delete` is
+just another `update` (to the all-zero record) as far as the archive is
+concerned, so "what the server learns" below reads literally over the
+IIPIR too: an as-of query from before a delete returns the value that was
+really there, not an agreed sentinel.
+
+A resize (Proposition 5.2) or an append-rows growth (Remark 5.3) inside
+the window needs no support code here either, because of how
+`IncClient::apply` handles each `StreamItem` (`docs/design.md`): a
+`Resize`/`Grow` changes the inner client's layout (and, for a resize, its
+hint and pin) but never its tracked `version()` — only the batch's own
+`StreamItem::Batch` does that — so a caller folds a `Resize`/`Grow` in via
+`inner_mut()` directly and reserves `TimeTravelClient::apply_transcript`
+for the `Batch` item alone (`crates/rrpir-timetravel/CLAUDE.md`). A resize
+is thus exactly the "moved pin" case above (§6.3: "a resize is such a
+scheduled move for every client"): `Rewind` starts using the new layout
+immediately, while `Replay` keeps using the archive, which names records
+rather than positions, so it does not need to know a resize happened at
+all.
+
+**Tested by**: `tests/over_iipir.rs` — see the Theorem 6.1 "Tested by"
+list above for `theorem_6_1_over_iipir_every_version`,
+`resize_inside_window`, and `growth_inside_window`; the History and "What
+the server learns" sections below cite its remaining tests.
 
 ## History (the §6.1 footnote)
 
@@ -196,7 +238,11 @@ value is always emitted separately, first).
 **Tested by**: `tests/history.rs::history_matches_reference` (checked
 against a reference database that also stores every version, including a
 batch that rewrites a cell to the value it already had — which produces
-no transcript entry at all, and so contributes no history entry either).
+no transcript entry at all, and so contributes no history entry either);
+`tests/over_iipir.rs::history_over_iipir_includes_bottom_intervals` (the
+same claim over the IIPIR: a slot's history includes `None` entries for
+the retained versions where it was `⊥`, e.g. between a delete and the
+re-insert that follows it).
 
 ## Retention and reach (§6.3)
 
@@ -286,7 +332,12 @@ still returns it — the construction offers no erasure.
 **Tested by**: `tests/retention.rs::deleted_value_readable_inside_window`
 ("deleting" a record by overwriting it to a sentinel value; an as-of
 query from before the delete still returns the prior value, while a query
-at `cur` reads the sentinel).
+at `cur` reads the sentinel);
+`tests/over_iipir.rs::deleted_value_readable_before_its_deletion_over_iipir`
+(the same claim over the IIPIR, where a query at `cur` decodes a real `⊥`
+rather than an agreed sentinel) and `bottom_before_insert_value_after`
+(the mirror image: `⊥` before an insert, the inserted value at and
+after).
 
 [`ArchiveIndex::suffix`]: ../crates/rrpir-timetravel/src/index.rs
 [`ArchiveIndex::change_versions`]: ../crates/rrpir-timetravel/src/index.rs

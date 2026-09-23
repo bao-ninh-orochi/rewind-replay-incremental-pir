@@ -4,10 +4,11 @@ Time-travel index PIR (paper §6): a server-side archive of past
 transcripts plus a client-side running-sum index, so a query answered
 once, at the current version, can be *replayed* to any other retained
 version — before or after the client's pin — without the target version
-ever reaching the server. Built generically over any `IndexReader` (the
-plain construction of §4, `rrpir-uipir`, exercised in this crate; §5's
-incremental construction over it is future work, once its client
-implements the same trait).
+ever reaching the server. Built generically over any `IndexReader`: the
+plain construction of §4 (`rrpir-uipir::Client`) and the incremental
+construction of §5 over it (`rrpir-iipir::IncClient`, `⊥` decoding
+included) go through the exact same code (Theorem 6.1) — see
+`tests/over_iipir.rs`.
 
 ## The idea
 
@@ -92,14 +93,14 @@ assert_eq!(after, vec![55, 66]);
 
 ## Status
 
-Implemented (S4), against `rrpir-uipir`'s `Client<S>` — the only
-`IndexReader` this crate's own tests exercise. `rrpir-iipir`'s
-`IncClient<S>` (`⊥` decoding, resize/growth inside the window) is a
-follow-up once that crate implements the trait; nothing here is
+Implemented (S4 + S4b), against both `IndexReader`s this repo has:
+`rrpir-uipir::Client<S>` (§4) and `rrpir-iipir::IncClient<S>` (§5 —
+`⊥` decoding at every version, a resize or an append-rows growth inside
+the retention window; see `tests/over_iipir.rs`). Nothing here is
 specialised against either one, since
 `TimeTravelClient` is generic over `IndexReader` alone (Theorem 6.1).
 
 See `docs/time-travel.md` for the archive and Eq. (4), the as-of formula
-and its equivalence proof, Theorem 6.1 test by test, history, retention
-and reach, joining clients, moved pins, and what the server learns
-(§6.3).
+and its equivalence proof, Theorem 6.1 test by test (both index PIRs),
+history, retention and reach, joining clients, moved pins, and what the
+server learns (§6.3).

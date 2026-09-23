@@ -296,3 +296,32 @@ untouched).
 (hint bytes and pin identical before/after growth; both the newly-inserted
 and the still-empty newly-available records decode correctly),
 `append_rows_respects_max_rows`.
+
+## §6 (time travel, `rrpir-timetravel`, S4/S4b)
+
+Paper §6 states Theorem 6.1: the construction of §4, or the IIPIR of §5
+over it, pinned at `0`, with the full version archive and the as-of query
+of Fig. 5, is a time-travel index PIR (Definition 3.4) for every retained
+version, with the server's per-query cost unchanged from an ordinary
+query at `cur`. `docs/time-travel.md` states the archive, Eq. (4), the
+as-of identity and its proof, and Theorem 6.1 clause by clause, test by
+test — this section only cross-links it, so the three math/design/
+time-travel documents read as one set.
+
+**Enforced by**: `TimeTravelClient<C: IndexReader>`
+(`crates/rrpir-timetravel`), generic over the small `IndexReader` trait
+(`version`, `pin`, `staleness`, `plaintext_bits`, `record_cells`,
+`num_records`, `apply_transcript`, `read_at_pin`, `decode`) that both
+`rrpir_uipir::Client<S>` (§4) and `rrpir_iipir::IncClient<S>` (§5)
+implement — so the same code answers as-of queries over either one, with
+no IIPIR-specific branch anywhere in `rrpir-timetravel`.
+
+**Tested by**: `crates/rrpir-timetravel/tests/theorem_6_1.rs` and its
+companions, against `rrpir-uipir::Client` (§4); `tests/over_iipir.rs`,
+the same claim against `rrpir-iipir::IncClient` (§5) — `⊥` decoding at
+every version, inserts/deletes/re-inserts into freed slots, and a resize
+(Proposition 5.2) or an append-rows growth (Remark 5.3) inside the
+retention window, since §6.3 identifies a resize as "a scheduled move for
+every client" that `Rewind` follows immediately while `Replay` still uses
+the archive, which names records rather than positions. See
+`docs/time-travel.md` for the full statement and proof.

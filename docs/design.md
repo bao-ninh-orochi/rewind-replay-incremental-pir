@@ -188,3 +188,30 @@ for the largest row count ever expected — `rrpir_lwe::index_pir_params`/
 Every violation above surfaces as a typed `IipirError`; the inner UIPIR's own
 boundaries (table above) still apply unchanged to every translated batch and
 transcript.
+
+## rrpir-timetravel (§6): time travel over either index PIR
+
+`rrpir-timetravel` sits *above* `rrpir-uipir`/`rrpir-iipir` rather than
+beside them: `TimeTravelClient<C: IndexReader>`'s own `src/` never
+imports `rrpir-iipir` at all (only as a dev-dependency, for its tests) —
+whatever `C` implements `IndexReader`, `finish_as_of`/`history`/`join`
+work unchanged (Theorem 6.1). Server-side there is no wrapper either: a
+`VersionArchive` just collects whichever `Transcript`s
+`Server::apply_batch`/`IncServer::apply`'s `StreamItem::Batch` already
+produced.
+
+Running the time-travel layer over `rrpir-iipir::IncClient` interacts
+with resizing in one way worth stating precisely: `IncClient::apply` on a
+`StreamItem::Resize`/`Grow` changes the inner client's layout (and, for a
+resize, its hint and pin) but never advances its tracked `version()` —
+only the batch's own `StreamItem::Batch` does that — so a caller folds a
+`Resize`/`Grow` in via `inner_mut()` directly and reserves
+`TimeTravelClient::apply_transcript` for the `Batch` item alone. This is
+exactly the "resize is a scheduled pin move" fact from the section above
+(§6.3): the archive index needs no code aware that a resize happened,
+since it names records rather than positions, and a resize changes no
+record's value.
+
+See `docs/time-travel.md` for the archive, the as-of identity, and
+Theorem 6.1 in full; see `tests/over_iipir.rs` for the concrete
+resize/growth-mid-window tests.
