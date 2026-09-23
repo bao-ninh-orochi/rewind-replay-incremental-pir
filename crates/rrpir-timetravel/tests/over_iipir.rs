@@ -425,6 +425,20 @@ fn run_theorem_6_1<S: LweScheme>(
     let mut tt = TimeTravelClient::new(client);
     let mut apply_rng = ChaCha20Rng::from_seed([scheme_tag ^ 0x5A; 32]);
 
+    // `die_round`/`born_round` couple the two reserved slots' one-shot
+    // transitions (`dense_round_batch`'s doc comment above) to the length
+    // of this run's own batch schedule, `rounds`, so the guarantee holds
+    // regardless of how many rounds a particular caller uses: `die_round`
+    // lands around a third of the way through (`.max(1)` keeps it at
+    // least round 1, so the sacrifice is live for at least one round
+    // before it dies), and `born_round` around two-thirds through
+    // (`.max(die_round + 1)` keeps it strictly after `die_round`, so the
+    // two one-shot events never collide and there is always a non-empty
+    // middle window in which the sacrifice is already bottom and the
+    // newborn slot is not yet live). Both callers below (`ROUNDS = 16` and
+    // `8`) leave rounds both before `die_round` and after `born_round`, so
+    // `check_all_slots_and_versions` observes both non-vacuity directions
+    // `assert_non_vacuous` checks for.
     let die_round = (rounds / 3).max(1);
     let born_round = ((2 * rounds) / 3).max(die_round + 1);
     for round in 1..=rounds {
@@ -482,8 +496,9 @@ fn theorem_6_1_over_iipir_every_version() {
     assert_non_vacuous(&coverage, 0.4, "theorem_6_1_over_iipir_every_version");
 }
 
-/// The deployed-`n` gate (S4's rules, carried over to S4b): the same claim
-/// once at each scheme's real LWE dimension, not just at toy dimensions,
+/// The deployed-`n` gate (carried over from the plain construction's own
+/// tests, `tests/theorem_6_1.rs`): the same claim once at each scheme's
+/// real LWE dimension, not just at toy dimensions,
 /// with a real noise budget (`DEFAULT_KAPPA`) checked at every resize this
 /// schedule does *not* trigger.
 #[test]
@@ -635,6 +650,7 @@ fn growth_inside_window() {
 
     let hint_before = tt.inner().inner().hint().as_slice().to_vec();
     let pin_before = tt.inner().pin();
+    let version_before_growth = oracle.version();
 
     let overflow_batch: Vec<IncOp> = (0..3)
         .map(|i| IncOp::Insert {
@@ -664,6 +680,10 @@ fn growth_inside_window() {
         apply_outcome(&mut tt, &outcome);
     }
 
+    assert!(
+        *tt.reach().start() < version_before_growth && version_before_growth < *tt.reach().end(),
+        "sanity: the growth must sit strictly inside the checked window"
+    );
     let mut query_rng = ChaCha20Rng::from_seed([66u8; 32]);
     let cov =
         check_all_slots_and_versions(&mut tt, &server, &mut query_rng, &oracle, server.capacity());
