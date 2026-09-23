@@ -7,7 +7,7 @@ segment, sharing one authoritative key-value map; `KeywordClient<S>` wraps
 `d` `rrpir-timetravel` clients sharing one version counter and one pin.
 Plus the §9 `eth_getBalance` workload built on it.
 
-Status: implemented (S5).
+Status: implemented.
 
 ## File map
 

@@ -22,14 +22,15 @@ rrpir-bench      = { path = "crates/rrpir-bench",      version = "0.1" }
 
 # rand 0.10 / rand_chacha 0.10 (latest stable pair, crates.io-verified at add
 # time): rand_chacha::ChaCha20Rng keeps `get_word_pos`/`set_word_pos`, the
-# seekable-stream property S1 needs to expand the LWE matrix in parallel,
-# bit-identically (disjoint keystream runs via `set_word_pos`).
+# seekable-stream property `rrpir-lwe` needs to expand the LWE matrix in
+# parallel, bit-identically (disjoint keystream runs via `set_word_pos`).
 rand        = "0.10"
 rand_chacha = "0.10"
 clap        = { version = "4", features = ["derive"] }
 proptest    = "1"
-# Pinned to the IKPIR commit this paper's baseline is ported from (master plan
-# D7): canonical upstream of bao-ninh-orochi/IKPIR, same commit.
+# Pinned to the IKPIR commit this paper's baseline is ported from: canonical
+# upstream of bao-ninh-orochi/IKPIR, the same commit NOTICE's PORTED-FROM
+# headers cite.
 segmented-cuckoo = { git = "https://github.com/orochi-network/IKPIR", rev = "fcfb2b540c1cfa92c2de5ec818db3aa9fc817395" }
 
 [workspace.lints.rust]

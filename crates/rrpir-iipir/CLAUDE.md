@@ -5,7 +5,7 @@ valid batches applied in order, smallest-free-slot allocation, resize by
 doubling (Prop 5.2), and growth without a new hint (Rem 5.3). Reaches
 `rrpir-uipir` **only** through its public API (Theorem 5.1).
 
-Status: implemented (S3).
+Status: implemented.
 
 ## File map
 

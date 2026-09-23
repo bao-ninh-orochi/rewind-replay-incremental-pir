@@ -6,7 +6,7 @@ Purpose: the updatable index PIR layer (§3.2, §4) — transcripts + codec,
 growth hooks (Remark 5.3), and the `IndexReader` trait `rrpir-timetravel` is
 generic over (Theorem 6.1). Built entirely on `rrpir-lwe`'s public API.
 
-Status: implemented (S2).
+Status: implemented.
 
 ## File map
 

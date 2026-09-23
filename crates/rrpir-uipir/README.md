@@ -105,6 +105,6 @@ module implements the break-even (ski-rental) rule that decides when.
 
 ## Status
 
-Implemented (S2), on top of `rrpir-lwe` (S1). Out of scope here: `⊥`/insert/delete
+Implemented, on top of `rrpir-lwe`. Out of scope here: `⊥`/insert/delete
 and resizing (`rrpir-iipir`), version archives and as-of queries
 (`rrpir-timetravel`).

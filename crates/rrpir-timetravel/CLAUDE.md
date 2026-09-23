@@ -6,7 +6,7 @@ client `ArchiveIndex` (running sums `P_{j,κ}(t)`, Eq. (4)), and
 pins), generic over the small `IndexReader` trait so Theorem 6.1 applies
 uniformly to §4's construction and to `rrpir-iipir` (§5) over it.
 
-Status: implemented (S4 + S4b), against both `IndexReader`s this repo
+Status: implemented, against both `IndexReader`s this repo
 has: `rrpir-uipir::Client<S>` (§4) and `rrpir-iipir::IncClient<S>` (§5).
 `tests/over_iipir.rs` exercises the latter — `⊥` decoding at every
 version, and a resize or an append-rows growth mid-window — through the

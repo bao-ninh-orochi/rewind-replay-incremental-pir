@@ -1,9 +1,9 @@
-//! Def. 2 (§3.1, correctness of a preprocessing index PIR), end to end:
-//! `Setup → Query → Answer → Recover` returns the queried record, for
+//! Definition 3.1 (§3.1, correctness of a preprocessing index PIR), end to
+//! end: `Setup → Query → Answer → Recover` returns the queried record, for
 //! every record, at every shape in the matrix, at the *deployed* LWE
-//! dimension (master plan §7: "do not establish correctness only at a
-//! toy dimension" — the old repo's lesson). A separate proptest at a toy
-//! `n` covers breadth over many random shapes instead.
+//! dimension — correctness must be established at deployed parameters, not
+//! only a toy dimension. A separate proptest at a toy `n` covers breadth
+//! over many random shapes instead.
 
 use proptest::prelude::*;
 use rand::SeedableRng;

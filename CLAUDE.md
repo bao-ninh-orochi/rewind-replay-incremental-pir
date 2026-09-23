@@ -9,9 +9,10 @@ turns that into an incremental index PIR with growth and resizing, and turns
 *that* into a time-travel index and keyword PIR that can answer queries as of
 any past version. Two LWE backends (FrodoPIR, SimplePIR) instantiate one
 generic engine, as in the reference implementation this workspace ports from
-(IKPIR).
+(IKPIR). All five protocol crates are implemented; see the root
+[`README.md`](README.md) for the paper↔code map and status table.
 
-## Planned workspace structure
+## Workspace structure
 
 ```
 crates/
@@ -22,18 +23,19 @@ crates/
   rrpir-uipir       §3.2,§4 transcripts + codec, DBMutation, Staleness F (over
                            Z), StalenessUpdate, Rewind, Replay, Server,
                            Client, pin moves, pin policies (§8.2), row growth
-                           hooks (Rem 5.3), trait `IndexReader` (used by §6).
+                           hooks (Remark 5.3), trait `IndexReader` (used by §6).
   rrpir-iipir       §5     incremental: slots, ⊥, valid batches (in order),
                            smallest-free allocation, resize by doubling
-                           (Prop 5.2), growth without a new hint.
+                           (Proposition 5.2), growth without a new hint.
   rrpir-timetravel  §6     server VersionArchive (retention), client
                            ArchiveIndex (running sums), TimeTravelClient:
                            as-of, history, retention, moved pins.
-  rrpir-keyword     §7,§9  time-travel keyword PIR over KV-SCF
-                           (`segmented-cuckoo`, git dependency on IKPIR at a
-                           pinned rev); eth_getBalance workload.
+  rrpir-keyword     §7,§9  time-travel keyword PIR over a KV-SCF
+                           (`segmented-cuckoo`, git dependency on
+                           `orochi-network/IKPIR` at a pinned rev);
+                           eth_getBalance workload.
   rrpir-bench       §8,§9  benchmark binaries (CSV), paper constants, report
-                           generator.
+                           generator — see its own CLAUDE.md/README.md.
 ```
 
 Dependency direction (no cycles):
@@ -45,6 +47,107 @@ rrpir-timetravel ← rrpir-keyword → segmented-cuckoo (git)
 all ← rrpir-bench
 ```
 
+### Per-crate file map
+
+```
+rrpir-lwe/src/
+  error.rs      LweError (Display + Error)
+  arith.rs      lift_p_to_q / round_q_to_p, the Δ-scaling (pub(crate))
+  layout.rs     Layout: the ρ×ω shape, row(i)/col(i,κ)/record_range(i)
+  scheme.rs     trait LweScheme; Frodo (ℓ=1, ternary); Simple (ℓ=reshape k,
+                uniform s, discrete Gaussian e, σ=6.4)
+  sampler.rs    public-matrix expansion (ChaCha20, seekable) + secret/error
+                samplers (pub(crate))
+  matvec.rs     blocked accumulate kernel + the cols(i)-windowed variant
+                Recover uses (pub(crate))
+  parallel.rs   scoped-thread fan-out behind *_parallel (pub(crate))
+  noise.rs      log2 tail bounds (Bernstein for Frodo, sub-Gaussian for
+                Simple), max_plaintext_bits, index_pir_params
+  pir.rs        LweConfig, Seed, PublicParams<S>, PublicMatrix, Database,
+                Hint, Query, QueryState, Answer, Setup<S>; setup(_parallel),
+                compute_hint(_parallel), expand_public_matrix(_parallel),
+                query, answer, recover
+  prepared.rs   PreparedQuery/PreparedState; prepare, query_prepared,
+                recover_prepared, repair_prepared (FrodoPIR Fig. 1)
+  patch.rs      CellDelta; patch_hint (entry-level hint patch, Eq. (2))
+  size.rs       byte sizes of hint/query/answer/public-params
+
+rrpir-uipir/src/
+  error.rs      UipirError (Display + Error, From<rrpir_lwe::LweError>)
+  batch.rs      Update { index, value } -- the UIPIR mutation space
+  transcript.rs Transcript (canonical, no public constructor), TranscriptBounds,
+                entry_bits (Proposition 4.6's L), NetChangeTracker (pub(crate),
+                DBMutation's net-change rule)
+  codec.rs      the wire codec (docs/transcript-format.md): encode, decode(bounds)
+  staleness.rs  Staleness (F): support (|supp F|), apply(&Transcript, &bounds)
+                (atomic), record(i), records(), to_cell_deltas(), clear()
+  rewind.rs     rewind, rewind_restricted (both return the multiply-add count)
+  replay.rs     replay
+  server.rs     Server<S> (params, db, version, pins, optional hint service),
+                ServerAnswer, SetupPublic<S>, GrowthEvent
+  client.rs     Client<S> (params, matrix, hint, pin, version, staleness,
+                prepared queue), Pending (opaque: query() + index() only)
+  policy.rs     PinPolicy, PolicyEvent, PublicStaleness, Decision; Never,
+                BreakEven, EveryBatch, BeforeEachQuery, Periodic; OpCounts
+  reader.rs     trait IndexReader (+ impl for Client<S>) -- rrpir-timetravel's
+                generic surface (Theorem 6.1)
+  lib.rs        crate docs (= README.md via include_str!) + re-exports
+
+rrpir-iipir/src/
+  error.rs   IipirError (Display + Error, From<UipirError>, From<LweError>)
+  op.rs      IncOp { Insert{value}, InsertAt{slot,value}, Update{slot,value}, Delete{slot} }
+  server.rs  ResizeMode, StreamItem<S> (Resize/Grow/Batch), MutationOutcome<S>,
+             IncServer<S> (inner: rrpir_uipir::Server<S>, free: BTreeSet<u32>,
+             mode, budget) -- setup, apply (dry run + resize + translate +
+             apply), answer, capacity/live/version/params, rebuild/append_rows
+             (private), least_doubling, check_budget (free functions)
+  client.rs  IncClient<S> (inner: rrpir_uipir::Client<S>) -- new, apply
+             (StreamItem), query, finish (decodes bottom), inner/inner_mut;
+             impl IndexReader (Record = Option<Vec<u32>>)
+  lib.rs     crate docs (= README.md via include_str!) + re-exports;
+             is_all_zero/decode_bottom (pub(crate), shared by server+client)
+
+rrpir-timetravel/src/
+  error.rs   TtError (Display + Error, From<rrpir_uipir::UipirError>)
+  archive.rs VersionArchive -- server-side transcript log: push, retention
+             floor (prune_before), since (bounds a joining client's
+             download), encoded_bytes
+  index.rs   ArchiveIndex -- client-side running sums P_{j,κ}(t): ingest
+             (StalenessUpdate's archive-side twin), suffix (Eq. (4)),
+             change_versions, prune_before, points/memory_bytes
+  client.rs  TimeTravelClient<C: IndexReader> -- new, join, apply_transcript,
+             finish_current, finish_as_of, history, prune_before, reach
+  lib.rs     crate docs (= README.md via include_str!) + re-exports
+
+rrpir-keyword/src/
+  error.rs   KeywordError (Display + Error, wraps CuckooError/UipirError/
+             TtError/LweError via From)
+  op.rs      KeywordOp -- Insert/Update/Delete
+  scheme.rs  KeywordScheme -- bridges segmented-cuckoo's three per-arity
+             CuckooKVStore constructors, the only per-arity code in the crate
+  config.rs  KeywordConfig::validate (Theorem 7.1's filter-term budget,
+             taking the absent-key term as the config-only worst case);
+             filter_term_absent/filter_term_present
+  wire.rs    KeywordPublic<S>, KeywordItem<S> (Block/Rebuild), KeywordQuery,
+             KeywordAnswer, KeywordPending, KeywordValue, HistoryEntry
+  server.rs  derive_pb (plaintext-width/Layout selection),
+             KeywordServer<C: KeywordScheme, S: LweScheme> -- new,
+             apply_block (two-pass validate-then-apply, TableFull -> rebuild),
+             answer
+  client.rs  KeywordClient<S: LweScheme> -- new, apply, query, finish_current,
+             finish_as_of, history, scan
+  workload/
+    value.rs      balance (96 bits) || checksum (16 bits) = 112-bit codec
+    generator.rs  WorkloadGenerator, BlockCounts
+    mod.rs        parse_block_counts (reads a caller-supplied trace CSV by
+                  column name; this crate carries no trace data of its own)
+  lib.rs     crate docs (= README.md via include_str!) + re-exports
+```
+
+Each crate's own `CLAUDE.md` expands this into invariants and rationale
+specific to it; this file states only what holds across the whole
+workspace.
+
 ## Notation (binding)
 
 Code identifiers follow the paper's names in comments (`qu`, `ans`, `st`,
@@ -53,16 +156,57 @@ matrix is **`F`**, never `ΔD`; **`n`** is the LWE dimension; the pin is
 **`t̄`** (`pin` in code), never `p`; **`p`** is the plaintext modulus;
 **`Δ = ⌊q/p⌋`**. Do not repurpose these names for anything else.
 
+## Invariants that must never break
+
+- **`F` is always the exact integer difference, over `Z`.** `F = D_cur −
+  D_t̄` (or, in an archive, a running sum with the same telescoping
+  property), never reduced mod `p` (Remark 4.2: reducing it would leak
+  `p·s·A·K` into the decode as pseudorandom noise). Enforced by
+  `Staleness::apply` (`rrpir-uipir`) and `ArchiveIndex::ingest`
+  (`rrpir-timetravel`), both `checked_*` and rejecting atomically rather
+  than wrapping or silently reducing.
+- **The hint changes only by an explicit pin move.** Only
+  `Client::move_pin_by_patch`/`move_pin_by_download`, or a resize/rebuild's
+  fresh `Client::new`/`KeywordClient::new`, ever write a client's `hint`.
+  No query, no `apply_transcript`/`apply_batch`, and no as-of read touches
+  it. This is the property the whole construction exists to provide (§4).
+- **Transcripts are canonical.** Sorted strictly by `(record, cell)`, one
+  entry per pair, every `γ` nonzero and in `(−p, p)` — enforced twice,
+  independently: by construction (`NetChangeTracker`, server-side) and by
+  validation (`Transcript::validate`, `codec::decode`). `Transcript` has no
+  public constructor; a value only ever comes from `Server::apply_batch` or
+  `codec::decode`.
+- **The restricted-Rewind count never reaches a `PinPolicy`.** A policy
+  observes only `PublicStaleness` (`|supp F|`, `n`, batches since the pin)
+  — never the per-query, index-dependent op count `rewind_restricted`
+  actually paid, which depends on `cols(i)` and would leak which record a
+  query touched.
+- **The target version is a parameter only of the finishing step.** `t`
+  appears only in `finish_as_of` (and, through it, `history`) — never in
+  `query`/`read_at_pin`, both of which run to completion, and are sent to
+  the server, before `t` is ever named. Tested by
+  `query_independent_of_target_version` in both `rrpir-timetravel` and
+  `rrpir-keyword`.
+- **Measured code stays single-threaded and non-SIMD.** A `*_parallel`
+  twin of a setup routine exists only for bench preambles and must be
+  bit-identical to its reference implementation, tested explicitly
+  (e.g. `rrpir-lwe`'s `setup_parallel_bit_identical_to_setup`) —
+  parallelism is never a flag on a timed path.
+
+Also unchanged throughout: no `unsafe` anywhere (`unsafe_code = "forbid"`,
+workspace-wide); no panics on caller-supplied input — every fallible entry
+point returns a typed, per-crate error.
+
 ## Engineering conventions
 
 - Workspace-inherited package keys, `[lints] workspace = true`,
   `#![warn(missing_docs)]` per library, `publish = false`, edition 2024,
   toolchain pinned to the latest stable (currently 1.98.1).
 - Dependencies only in `[workspace.dependencies]`, latest stable verified on
-  the registry at the time of adding (ONR-039), lockfile committed. Planned
-  set: `rand`, `rand_chacha`, `clap`, `proptest`, `segmented-cuckoo` (git,
-  `orochi-network/IKPIR`, pinned `rev`). Nothing else without a recorded
-  reason.
+  the registry at the time of adding (ONR-039), lockfile committed:
+  `rand`, `rand_chacha`, `clap`, `proptest`, `segmented-cuckoo` (git,
+  `orochi-network/IKPIR`, pinned `rev` — the same commit `NOTICE`'s
+  `PORTED-FROM` headers cite). Nothing else without a recorded reason.
 - Files ported from IKPIR carry a `PORTED-FROM: IKPIR <path> @ fcfb2b5`
   header; `NOTICE` lists every one.
 - Module doc header: purpose, the paper's statement (§/Eq./Lemma), design,

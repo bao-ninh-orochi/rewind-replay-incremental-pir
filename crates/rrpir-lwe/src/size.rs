@@ -3,7 +3,7 @@
 //!
 //! # Purpose
 //!
-//! Master plan §6 (Table 1, T1): every operation's byte footprint is a
+//! `docs/paper-numbers.md` (T1): every operation's byte footprint is a
 //! number the paper needs, and it must come from a unit-tested function,
 //! never be hand-typed. This module is that function set, modeled on
 //! IKPIR's `BackendWireSize` trait's convention but as plain functions —
@@ -27,7 +27,7 @@
 //!
 //! - `docs/parameters.md` — the paper-configs table this module's numbers
 //!   feed.
-//! - `rrpir-bench` (S6) — Table 1's byte columns.
+//! - `rrpir-bench` — Table 1's byte columns.
 
 use crate::pir::{Answer, Hint, Query};
 

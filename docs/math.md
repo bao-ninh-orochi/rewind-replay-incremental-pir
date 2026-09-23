@@ -3,7 +3,7 @@
 Every identity/claim below is paper §4 ("Rewind and Replay: An Updatable
 Index PIR"), each stated exactly as in `paper/main/main.tex`, with a
 one-line proof sketch and the test that checks it. This file starts with
-§4 (`rrpir-uipir`, S2); later steps append their own sections rather than
+§4 (`rrpir-uipir`); later sections append their own material rather than
 duplicating this one.
 
 Notation: `D_t` is the processed database after `t` batches (`D_0` from
@@ -143,7 +143,7 @@ and this crate tests directly against `PinPolicy::BreakEven`:
 - "for a single changed cell the rule is 2-competitive" —
   `tests/policy.rs::break_even_is_2_competitive_for_a_single_cell`.
 
-## §3.2/§5 (incremental index PIR, `rrpir-iipir`, S3)
+## §3.2/§5 (incremental index PIR, `rrpir-iipir`)
 
 Paper §3.2 states the IIPIR syntax; §5 states what the reduction from a UIPIR
 preserves and costs. Notation continues from §4 above: `N̂` is the IIPIR's slot
@@ -287,8 +287,8 @@ computes the row target `⌈N̂'/ℓ⌉`, errors with
 `max_rows` (the reason `plaintext_bits` was chosen the way it was), otherwise
 calls only `rrpir_uipir::Server::grow_rows` — which zero-fills new rows and
 leaves every hint (service or client) untouched, since `A·D` only gains rows
-of zeros (`rrpir_lwe::Database::grow_rows`/`PublicMatrix::extend_to`, S1/S2's
-own guarantee, reused here unchanged) — and reports `StreamItem::Grow`, which
+of zeros (`rrpir_lwe::Database::grow_rows`/`PublicMatrix::extend_to` —
+`rrpir-lwe`/`rrpir-uipir`'s own guarantee, reused here unchanged) — and reports `StreamItem::Grow`, which
 `IncClient::apply` folds in via `Client::grow_rows` (hint, pin, and `F`
 untouched).
 
@@ -297,11 +297,11 @@ untouched).
 and the still-empty newly-available records decode correctly),
 `append_rows_respects_max_rows`.
 
-## §6 (time travel, `rrpir-timetravel`, S4/S4b)
+## §6 (time travel, `rrpir-timetravel`)
 
 Paper §6 states Theorem 6.1: the construction of §4, or the IIPIR of §5
 over it, pinned at `0`, with the full version archive and the as-of query
-of Fig. 5, is a time-travel index PIR (Definition 3.4) for every retained
+of Fig. 5, is a time-travel index PIR (Definition 3.6) for every retained
 version, with the server's per-query cost unchanged from an ordinary
 query at `cur`. `docs/time-travel.md` states the archive, Eq. (4), the
 as-of identity and its proof, and Theorem 6.1 clause by clause, test by

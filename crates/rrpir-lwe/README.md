@@ -66,5 +66,5 @@ the same `setup`/`query`/`answer`/`recover` shapes; see their rustdoc.
 
 ## Status
 
-Implemented (S1). Out of scope here: versions, transcripts, `F`, Rewind,
-Replay — those are `rrpir-uipir` (S2).
+Implemented. Out of scope here: versions, transcripts, `F`, Rewind,
+Replay — those are `rrpir-uipir`.

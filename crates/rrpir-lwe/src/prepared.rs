@@ -2,14 +2,15 @@
 // (the near-identical simple/backend.rs carries the same pattern).
 // Changed: IKPIR's `PreparedSlot`/`FrodoClientState` (a stateful queue
 // behind the `PrecomputingPirBackend` trait) is restructured as a
-// value-based `prepare`/`query_prepared`/`recover_prepared` triple, per
-// the plan's normative signatures -- queueing multiple prepared pairs is
-// left to the caller (e.g. a `VecDeque<PreparedQuery>` in `rrpir-uipir`).
-// `repair_prepared` implements the plan's `c[x] += gamma*(b0[row(j)] -
+// value-based `prepare`/`query_prepared`/`recover_prepared` triple --
+// queueing multiple prepared pairs is left to the caller (e.g. a
+// `VecDeque<PreparedQuery>` in `rrpir-uipir`).
+// `repair_prepared` implements the `c[x] += gamma*(b0[row(j)] -
 // e[row(j)])` identity, which is O(1) per changed cell; IKPIR's
 // `patch_slot_c` instead recomputes the O(n) dot product `secret . A_row`
-// per patched row per slot. This is a deliberate improvement mandated by
-// the plan's math section, not an ad hoc choice -- see `S1-lwe.impl.md`.
+// per patched row per slot. This is a deliberate improvement, derived from
+// the same O(1)-per-cell correction Rewind uses (paper §4.5), not an ad
+// hoc choice.
 
 //! FrodoPIR Fig. 1-style query precomputation: amortise the per-query LWE
 //! sampling across a batch of upcoming queries.

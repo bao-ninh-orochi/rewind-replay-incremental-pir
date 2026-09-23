@@ -5,8 +5,7 @@
 // the 32-byte `Seed` this crate uses is passed to `ChaCha20Rng::from_seed`
 // directly (IKPIR's 16-byte seed is zero-padded to 32 first); the
 // generic samplers take `R: rand::CryptoRng + ?Sized` (rand 0.10's
-// `CryptoRng` already requires `Rng`, replacing IKPIR's `RngCore` bound —
-// see `S1-lwe.impl.md`'s pre-flight notes for the rand-0.10 API check).
+// `CryptoRng` already requires `Rng`, replacing IKPIR's `RngCore` bound).
 
 //! Deterministic sampling primitives: the public matrix expansion, and the
 //! secret/error distributions of both schemes.
