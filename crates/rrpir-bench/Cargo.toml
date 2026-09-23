@@ -29,6 +29,9 @@ rand             = { workspace = true }
 rand_chacha      = { workspace = true }
 clap             = { workspace = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 # Every paper-number ID (docs/paper-numbers.md) gets its own bench target,
 # declared here up front so later work only ever replaces its own file. A
 # target with no measurement code yet is a stub (`rrpir_bench::cli::run_stub`)

@@ -9,10 +9,15 @@ Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 `simple-18`, `simple-20`, `frodo-16-32B`, `simple-20-32B`, `dev-frodo`,
 `dev-simple`), `cli` (`CommonArgs` + the not-yet-implemented-bench stub
 body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
-`measure` (`measure`/`Stats`), `workload` (seeded records/change sets),
-`constants` (`N0`). One binary group per paper-number ID
-(`docs/paper-numbers.md`); `report` (CSV to Markdown/LaTeX under
-`results/report/`) is future work.
+`measure` (`measure`/`Stats`), `staleness_build` (exact-count batch
+construction and incremental support growth — `Spread`, `k_cells_batch`,
+`full_record_batch`, `GrowingStaleness`, `log_grid`; used by
+`t1_staleness_ops`/`f1_epoch`/`f2_staleness_curve`), `t5_sim` (the pure
+combinatorial pin-policy simulator and offline-optimum DP — `Trace`, the
+five named trace generators, `simulate_policy`, `opt_dp`; used by
+`t5_pin_policy`), `workload` (seeded records/change sets), `constants`
+(`N0`). One binary group per paper-number ID (`docs/paper-numbers.md`);
+`report` (CSV to Markdown/LaTeX under `results/report/`) is future work.
 
 Invariants to keep:
 
@@ -45,3 +50,29 @@ Invariants to keep:
   `rrpir_lwe::index_pir_params` — never hand-typed, in this crate or in
   `scripts/lib.sh` (which mirrors only the config *names*, for `--config`
   validation and sweeps, never a shape).
+- A bench that needs a batch changing an exact number of cells (T1, F1, F2)
+  builds it through `staleness_build`, which bumps each chosen cell's
+  *current* value by one (mod `p`) rather than drawing a fresh random value —
+  a real change is guaranteed by construction, never left to the low-but
+  -nonzero chance that a random value collides with the old one. Do not
+  replace this with `workload`'s plain random generators for an
+  exact-count column; they are for T1_lwe_ops-style workloads that only need
+  *a* database, not an exact transcript size.
+- `t5_sim::simulate_policy` always drives a real, concretely-typed
+  `rrpir_uipir::policy` implementation (`Never`/`BreakEven`/`EveryBatch`/
+  `BeforeEachQuery`), never a re-implementation of the rule — a ratio T5
+  reports is a claim about the shipped code. `t5_sim::opt_dp`'s inner loop
+  uses a generation-tagged `Vec`, not a `HashMap`/`HashSet`, purely for
+  performance at paper-scale trace lengths (`T` in the tens of thousands);
+  keep any future change to that function's asymptotics in mind before
+  reverting to a simpler-looking hash-based version.
+- `n` (the LWE dimension) never shrinks for a `dev-*` config — only the
+  database shape (`num_records`/`record_bits`) does. A bench whose cost is
+  driven by `n` independent of the database size (a hint patch's
+  `Theta(n*c)`, `t5_sim`'s `Theta(T^2)` over up to `4n` queries, `f1_epoch`'s
+  `EveryBatch` patching `Theta(n*tau*k_cells)` every batch) must shrink its
+  *own* parameters for a `dev-*` config name (see `f1_epoch::EpochShape`/
+  `Q_VALUES_DEV`, `t5_pin_policy`'s `--q-max` default) rather than assume
+  `--config dev-*` alone makes it fast — `scripts/smoke.sh` calls every
+  bench exactly the same way, with no extra flags, so the bench itself is
+  the only place such a reduction can live.
