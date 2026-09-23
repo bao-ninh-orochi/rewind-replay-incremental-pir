@@ -28,3 +28,39 @@ segmented-cuckoo = { workspace = true }
 rand             = { workspace = true }
 rand_chacha      = { workspace = true }
 clap             = { workspace = true }
+
+# Every paper-number ID (docs/paper-numbers.md) gets its own bench target,
+# declared here up front so later work only ever replaces its own file. A
+# target with no measurement code yet is a stub (`rrpir_bench::cli::run_stub`)
+# that parses the common flags and exits 0.
+[[bench]]
+name    = "t1_lwe_ops"
+harness = false
+
+[[bench]]
+name    = "t1_staleness_ops"
+harness = false
+
+[[bench]]
+name    = "f1_epoch"
+harness = false
+
+[[bench]]
+name    = "f2_staleness_curve"
+harness = false
+
+[[bench]]
+name    = "t3_timetravel"
+harness = false
+
+[[bench]]
+name    = "t4_incremental"
+harness = false
+
+[[bench]]
+name    = "t5_pin_policy"
+harness = false
+
+[[bench]]
+name    = "t6_eth"
+harness = false
