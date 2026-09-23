@@ -20,6 +20,8 @@
 //! | [`mod@env`] | [`env::RunMeta`], the `git_commit`/`machine` provenance columns |
 //! | [`error`] | [`BenchError`] |
 //! | [`measure`] | [`measure::measure`]/[`measure::Stats`], the warm-up-then-repeat timing harness |
+//! | [`staleness_build`] | [`staleness_build::GrowingStaleness`] and batch builders with exact, guaranteed entry counts (T1, F1, F2) |
+//! | [`t5_sim`] | the pure combinatorial pin-policy simulator and offline optimum (T5) |
 //! | [`throughput`] | [`throughput::answer_bytes`], the cells-vs-logical byte counts behind `Answer`'s GB/s columns |
 //! | [`workload`] | seeded synthetic records and change sets |
 //!
@@ -34,6 +36,8 @@ pub mod csv;
 pub mod env;
 pub mod error;
 pub mod measure;
+pub mod staleness_build;
+pub mod t5_sim;
 pub mod throughput;
 pub mod workload;
 

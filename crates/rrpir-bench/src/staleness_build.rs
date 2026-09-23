@@ -1,0 +1,378 @@
+//! Deterministic batch construction for the staleness-scale benches (T1,
+//! F1, F2): build [`rrpir_uipir::Update`]s that change an *exact*, chosen
+//! set of cells.
+//!
+//! # Purpose
+//!
+//! `rrpir_uipir::Update` always overwrites a whole record (paper §3.2's
+//! mutation space `M`); there is no partial-cell update. To make a batch
+//! that changes exactly `k` cells of a record, or exactly `c` cells overall,
+//! this module reads the record's *current* value off the server's
+//! [`Database`] and bumps only the chosen cells to a guaranteed-different
+//! value (`(old + 1) mod p`) — so the resulting transcript's entry count is
+//! exactly what was asked for, never left to the chance that a fresh random
+//! value happens to collide with the old one. T1 (Table 1's staleness
+//! columns), F1 (the epoch comparison), and F2 (the staleness curve) all
+//! report exact counts next to wall-clock (the binding measurement rules),
+//! and this module is what makes those counts exact by construction.
+//!
+//! # Design / architecture
+//!
+//! [`Spread`] names the two shapes the plan's fairness note calls for:
+//! `Uniform` scatters changed cells across records and, within a record,
+//! across cell positions — the worst case for `rrpir_lwe`'s `TouchedRuns`
+//! patch coalescing; `Records` rewrites whole, contiguous records in index
+//! order — the best case (SimplePIR's shared rows put adjacent records'
+//! columns next to each other). [`k_cells_batch`]/[`full_record_batch`]
+//! build one self-contained batch (T1's per-op section, F1's per-batch
+//! updates); [`GrowingStaleness`] instead grows a *running* support by an
+//! exact delta each call, tracking every `(record, cell)` pair it has
+//! already touched so a later call never re-touches (and hence never
+//! silently fails to grow) a cell — used wherever a bench walks an
+//! ascending grid of target supports `c` (T1's fixed grid, F2's log grid),
+//! so the whole grid costs `O(final c)` of `DBMutation` work rather than
+//! `O(sum of every c_i)` from rebuilding at each point.
+//!
+//! # Related files
+//!
+//! - `benches/t1_staleness_ops.rs`, `benches/f1_epoch.rs`,
+//!   `benches/f2_staleness_curve.rs` — the three consumers.
+//! - `rrpir_uipir::batch::Update`, `rrpir_uipir::server::Server::apply_batch`
+//!   — a built batch is only ever meaningful once applied there.
+
+use rand::Rng;
+use rrpir_lwe::{Database, Layout};
+use rrpir_uipir::Update;
+use std::collections::HashSet;
+
+/// How changed cells are spread across records (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spread {
+    /// Scattered across records and, within a record, across cell
+    /// positions — worst case for run-coalescing.
+    Uniform,
+    /// Whole, contiguous records in index order — best case for
+    /// run-coalescing.
+    Records,
+}
+
+/// The value guaranteed different from `old` in `[0, 2^plaintext_bits)`,
+/// wrapping — deterministic, so a caller's requested cell count is always
+/// exactly what the resulting transcript reports, never a probabilistic
+/// near-certainty.
+fn bump(old: u32, plaintext_bits: u32) -> u32 {
+    let modulus = 1u32 << plaintext_bits;
+    (old + 1) % modulus
+}
+
+/// Draw one uniform value in `[0, bound)` via reject-then-modulo (no bias)
+/// — the same technique `rrpir_lwe::sampler` and `rrpir_bench::workload`
+/// use independently; duplicated here (rather than made `pub` on
+/// `workload`) to keep this module's only dependency on that one the
+/// public `Update`/`Database`/`Layout` types.
+fn uniform_below<R: Rng + ?Sized>(rng: &mut R, bound: u32) -> u32 {
+    debug_assert!(bound > 0, "uniform_below: bound must be positive");
+    let zone = u32::MAX - (u32::MAX % bound);
+    loop {
+        let x = rng.next_u32();
+        if x < zone {
+            return x % bound;
+        }
+    }
+}
+
+/// `count` distinct values in `[0, bound)` (clamped to `bound`), sorted —
+/// a deterministic iteration order keeps a bench's generated batch
+/// reproducible for a fixed seed independent of `HashSet`'s hash order.
+fn distinct_sorted<R: Rng + ?Sized>(rng: &mut R, bound: u32, count: u32) -> Vec<u32> {
+    let count = count.min(bound);
+    let mut seen = HashSet::with_capacity(count as usize);
+    while (seen.len() as u32) < count {
+        seen.insert(uniform_below(rng, bound));
+    }
+    let mut out: Vec<u32> = seen.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+/// `count` distinct cell offsets in `[0, w)` (clamped to `w`), sorted.
+fn distinct_cells<R: Rng + ?Sized>(rng: &mut R, w: u32, count: u32) -> Vec<u32> {
+    distinct_sorted(rng, w, count)
+}
+
+/// Pick `num_ops` records to touch, per `spread`: `Records` takes the first
+/// `num_ops` indices in order (contiguous, from `0`); `Uniform` takes
+/// `num_ops` distinct indices scattered across `[0, num_records)`.
+fn pick_records<R: Rng + ?Sized>(
+    spread: Spread,
+    num_records: u32,
+    num_ops: u32,
+    rng: &mut R,
+) -> Vec<u32> {
+    let num_ops = num_ops.min(num_records);
+    match spread {
+        Spread::Records => (0..num_ops).collect(),
+        Spread::Uniform => distinct_sorted(rng, num_records, num_ops),
+    }
+}
+
+/// Build a batch of `num_ops` updates, each changing exactly `k` cells
+/// (clamped to `w`) of a distinct record read from `db`'s current state.
+/// `spread` governs both which records are touched and, for `Uniform`,
+/// which `k` cell positions within each are chosen (for `Records`, the
+/// first `k` cell positions — contiguous, the best case for coalescing).
+///
+/// # Constraints
+///
+/// Panics (via the layout accessors it calls) if `db`'s layout does not
+/// match `layout` — every caller in this crate passes `db.layout()` (or an
+/// equal value) directly.
+pub fn k_cells_batch<R: Rng + ?Sized>(
+    db: &Database,
+    layout: Layout,
+    plaintext_bits: u32,
+    num_ops: u32,
+    k: u32,
+    spread: Spread,
+    rng: &mut R,
+) -> Vec<Update> {
+    let w = layout.record_cells();
+    let records = pick_records(spread, layout.num_records(), num_ops, rng);
+    records
+        .into_iter()
+        .map(|record| {
+            let mut value = db.record(record).to_vec();
+            let cells = match spread {
+                Spread::Records => (0..k.min(w)).collect(),
+                Spread::Uniform => distinct_cells(rng, w, k),
+            };
+            for cell in cells {
+                value[cell as usize] = bump(value[cell as usize], plaintext_bits);
+            }
+            Update {
+                index: record,
+                value,
+            }
+        })
+        .collect()
+}
+
+/// Build a batch of `num_ops` updates, each rewriting *every* cell of a
+/// distinct record read from `db`'s current state (every cell bumped, so
+/// every one of the `w` cells is a real, guaranteed change).
+pub fn full_record_batch<R: Rng + ?Sized>(
+    db: &Database,
+    layout: Layout,
+    plaintext_bits: u32,
+    num_ops: u32,
+    spread: Spread,
+    rng: &mut R,
+) -> Vec<Update> {
+    let records = pick_records(spread, layout.num_records(), num_ops, rng);
+    records
+        .into_iter()
+        .map(|record| {
+            let value: Vec<u32> = db
+                .record(record)
+                .iter()
+                .map(|&old| bump(old, plaintext_bits))
+                .collect();
+            Update {
+                index: record,
+                value,
+            }
+        })
+        .collect()
+}
+
+/// Grows a running support by an exact delta each call, remembering every
+/// `(record, cell)` it has already touched so growth is always monotonic —
+/// a later call never re-touches (and so never fails to add) an
+/// already-changed cell (module docs).
+#[derive(Debug, Default)]
+pub struct GrowingStaleness {
+    touched: HashSet<(u32, u32)>,
+}
+
+impl GrowingStaleness {
+    /// A fresh tracker with nothing touched yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of distinct cells touched so far (the support this tracker
+    /// has grown to across every [`GrowingStaleness::grow`] call).
+    pub fn touched_len(&self) -> usize {
+        self.touched.len()
+    }
+
+    /// Build updates that add exactly `delta` newly-touched cells (clamped
+    /// to the layout's remaining capacity, `N̂·w − touched_len()`), reading
+    /// current values from `db`, spread per `spread`. Returns the updates
+    /// (apply with `Server::apply_batch`, then feed the resulting
+    /// transcript to a `Client` if the caller wants a matching `Staleness`)
+    /// and the exact number of cells they change.
+    ///
+    /// `Uniform` scatters the new cells across records chosen uniformly at
+    /// random from the whole layout (independent of which records were
+    /// touched by earlier calls); `Records` extends the contiguous block
+    /// of fully-rewritten records this tracker has been using (record
+    /// `touched_len()/w` onward), so a `Records`-grown batch stays
+    /// contiguous across repeated `grow` calls, not just within one.
+    pub fn grow<R: Rng + ?Sized>(
+        &mut self,
+        db: &Database,
+        layout: Layout,
+        plaintext_bits: u32,
+        delta: usize,
+        spread: Spread,
+        rng: &mut R,
+    ) -> (Vec<Update>, usize) {
+        let w = layout.record_cells() as usize;
+        let n = layout.num_records() as usize;
+        let capacity = n * w;
+        let delta = delta.min(capacity.saturating_sub(self.touched.len()));
+        if delta == 0 {
+            return (Vec::new(), 0);
+        }
+
+        // Group the new (record, cell) pairs by record so each becomes one
+        // Update.
+        let mut by_record: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        let mut added = 0usize;
+        match spread {
+            Spread::Records => {
+                // Extend the contiguous block this tracker has been
+                // filling: record `touched.len() / w` onward, w cells at a
+                // time (already-touched records are never revisited, since
+                // Records-mode always fills a record fully before moving
+                // on).
+                let mut record = (self.touched.len() / w) as u32;
+                let mut cell = (self.touched.len() % w) as u32;
+                while added < delta && (record as usize) < n {
+                    if self.touched.insert((record, cell)) {
+                        by_record.entry(record).or_default().push(cell);
+                        added += 1;
+                    }
+                    cell += 1;
+                    if cell >= w as u32 {
+                        cell = 0;
+                        record += 1;
+                    }
+                }
+            }
+            Spread::Uniform => {
+                while added < delta {
+                    let record = uniform_below(rng, n as u32);
+                    let cell = uniform_below(rng, w as u32);
+                    if self.touched.insert((record, cell)) {
+                        by_record.entry(record).or_default().push(cell);
+                        added += 1;
+                    }
+                }
+            }
+        }
+
+        let updates = by_record
+            .into_iter()
+            .map(|(record, cells)| {
+                let mut value = db.record(record).to_vec();
+                for cell in cells {
+                    value[cell as usize] = bump(value[cell as usize], plaintext_bits);
+                }
+                Update {
+                    index: record,
+                    value,
+                }
+            })
+            .collect();
+        (updates, added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    fn small_db(num_records: u32, w: u32, pb: u32) -> (Database, Layout) {
+        let layout = Layout::new(num_records, w, 1).unwrap();
+        let cells: Vec<u32> = (0..num_records * w).map(|i| i % (1 << pb)).collect();
+        let db = Database::from_records(layout, &cells, pb).unwrap();
+        (db, layout)
+    }
+
+    #[test]
+    fn k_cells_batch_changes_exactly_k_per_op() {
+        let (db, layout) = small_db(20, 10, 8);
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        for spread in [Spread::Uniform, Spread::Records] {
+            let batch = k_cells_batch(&db, layout, 8, 6, 3, spread, &mut rng);
+            assert_eq!(batch.len(), 6, "spread={spread:?}");
+            for op in &batch {
+                let before = db.record(op.index);
+                let changed = before
+                    .iter()
+                    .zip(op.value.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(changed, 3, "spread={spread:?} op={op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_record_batch_changes_all_cells() {
+        let (db, layout) = small_db(10, 5, 8);
+        let mut rng = ChaCha20Rng::seed_from_u64(2);
+        let batch = full_record_batch(&db, layout, 8, 4, Spread::Uniform, &mut rng);
+        assert_eq!(batch.len(), 4);
+        for op in &batch {
+            let before = db.record(op.index);
+            assert!(before.iter().zip(op.value.iter()).all(|(a, b)| a != b));
+        }
+    }
+
+    #[test]
+    fn records_spread_touches_contiguous_records_from_zero() {
+        let (db, layout) = small_db(10, 5, 8);
+        let mut rng = ChaCha20Rng::seed_from_u64(3);
+        let batch = full_record_batch(&db, layout, 8, 4, Spread::Records, &mut rng);
+        let mut indices: Vec<u32> = batch.iter().map(|u| u.index).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn growing_staleness_reaches_exact_target_and_never_repeats_a_cell() {
+        let (db, layout) = small_db(50, 20, 8);
+        let mut rng = ChaCha20Rng::seed_from_u64(4);
+        for spread in [Spread::Uniform, Spread::Records] {
+            let mut g = GrowingStaleness::new();
+            let mut db_state = db.clone();
+            let mut total = 0usize;
+            for target_delta in [10, 5, 37, 1, 200] {
+                let (updates, added) = g.grow(&db_state, layout, 8, target_delta, spread, &mut rng);
+                total += added;
+                assert_eq!(g.touched_len(), total, "spread={spread:?}");
+                for u in &updates {
+                    db_state.record_mut(u.index).copy_from_slice(&u.value);
+                }
+            }
+            assert_eq!(total, 10 + 5 + 37 + 1 + 200);
+        }
+    }
+
+    #[test]
+    fn growing_staleness_clamps_at_capacity() {
+        let (db, layout) = small_db(4, 3, 8); // capacity = 12
+        let mut rng = ChaCha20Rng::seed_from_u64(5);
+        let mut g = GrowingStaleness::new();
+        let (_updates, added) = g.grow(&db, layout, 8, 1000, Spread::Uniform, &mut rng);
+        assert_eq!(added, 12);
+        let (_updates2, added2) = g.grow(&db, layout, 8, 5, Spread::Uniform, &mut rng);
+        assert_eq!(added2, 0, "already at capacity, nothing left to add");
+    }
+}

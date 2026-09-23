@@ -301,4 +301,17 @@ mod tests {
     fn ceil_log2_zero_panics() {
         ceil_log2(0);
     }
+
+    /// N0's independently-derived `L` (`ceil_log2`, above) must equal the
+    /// real `rrpir_uipir::entry_bits` this crate's staleness benches (T1,
+    /// F1, F2) use for `fixed_width_bits_per_entry` — otherwise the paper's
+    /// analytic constant and the measured columns could silently drift
+    /// apart at the 1 GiB shape (`docs/paper-numbers.md`'s N0/T1).
+    #[test]
+    fn entry_bits_l_matches_n0_at_1gib_shape() {
+        use rrpir_lwe::LweScheme;
+        let s = illustrative_shape(Simple::DEFAULT_LWE_DIM);
+        let l = rrpir_uipir::entry_bits(s.num_records, s.record_cells, s.plaintext_bits);
+        assert_eq!(l, s.l_bits);
+    }
 }
