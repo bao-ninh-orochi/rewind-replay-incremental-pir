@@ -20,16 +20,30 @@
 //!   needs the concrete scheme type, to hold a live store.
 //! - **`apply`'s `Block` case pre-checks every segment's expected next
 //!   version before applying any of them**, using only read-only
-//!   accessors. This is the one failure mode reachable from a malformed or
-//!   out-of-order [`KeywordItem`] (this client never advances one segment's
-//!   inner client without going through `TimeTravelClient::apply_transcript`
-//!   for every segment, so `TtError::Desynchronized` cannot otherwise
-//!   arise) — checking it first keeps a rejected `Block` from partially
-//!   desynchronizing the segments (ONR-005).
+//!   accessors — a cheap, atomic rejection for the common
+//!   out-of-order/duplicate case. That check alone does not prove
+//!   `TimeTravelClient::apply_transcript` will succeed, though: a
+//!   version-correct transcript can still be rejected deeper down (e.g. a
+//!   staleness/running-sum overflow), so the loop that actually applies
+//!   transcripts propagates that error instead of assuming it cannot
+//!   happen. If it happens after one or more *other* segments in the same
+//!   call already advanced, this client is marked
+//!   [`KeywordClient::is_desynchronized`] and refuses every further call
+//!   except a `Rebuild` (the only item that replaces it outright, so it is
+//!   the sole way back).
 //! - **`Rebuild` replaces the whole client** — `TimeTravelClient::new`
 //!   pinned at the rebuild's version, one per segment — matching the paper:
 //!   time travel does not reach across a rebuild, so there is nothing to
-//!   carry over.
+//!   carry over. This also clears any prior desynchronization.
+//! - **`history` calls each segment's own `history` exactly once.** That
+//!   method already does one `Rewind`+`Recover` internally and returns a
+//!   step function (this record's value at its own floor and at every
+//!   later version where one of its cells changed, constant in between —
+//!   see `rrpir_timetravel::TimeTravelClient::history`'s doc comment); this
+//!   method looks up each segment's value at every version in the union by
+//!   binary-searching that step function, never by re-querying a segment
+//!   per version (which would repeat the expensive part once per version
+//!   instead of once per segment).
 //!
 //! # Related files
 //!
@@ -53,6 +67,9 @@ use std::ops::RangeInclusive;
 pub struct KeywordClient<S> {
     cuckoo: CuckooParams,
     segments: Vec<TimeTravelClient<Client<S>>>,
+    /// Set if a `Block`'s transcript was rejected after one or more other
+    /// segments in the same call already advanced (see the module docs).
+    desynchronized: bool,
 }
 
 impl<S: LweScheme> KeywordClient<S> {
@@ -71,20 +88,46 @@ impl<S: LweScheme> KeywordClient<S> {
         Self {
             cuckoo: public.cuckoo,
             segments,
+            desynchronized: false,
         }
     }
 
+    /// [`KeywordError::ClientDesynchronized`] if a prior `Block` left this
+    /// client's segments unable to be trusted to share one version;
+    /// `Ok(())` otherwise.
+    fn check_desynchronized(&self) -> Result<(), KeywordError> {
+        if self.desynchronized {
+            return Err(KeywordError::ClientDesynchronized);
+        }
+        Ok(())
+    }
+
+    /// Whether a prior `Block` left this client's segments desynchronized
+    /// (see the module docs). The only way forward from `true` is a fresh
+    /// [`KeywordItem::Rebuild`], which replaces this client outright.
+    pub fn is_desynchronized(&self) -> bool {
+        self.desynchronized
+    }
+
     /// Fold in one [`KeywordItem`]: a `Block`'s `d` transcripts (one per
-    /// segment, atomically), or a `Rebuild`'s fresh setup (replaces this
-    /// client entirely, pinned at the rebuild's version — time travel does
-    /// not reach across a rebuild, so nothing here carries over).
+    /// segment), or a `Rebuild`'s fresh setup (replaces this client
+    /// entirely, pinned at the rebuild's version — time travel does not
+    /// reach across a rebuild, so nothing here carries over, and any prior
+    /// desynchronization is cleared).
     ///
     /// # Errors
     ///
+    /// [`KeywordError::ClientDesynchronized`] for a `Block` if this client
+    /// is already desynchronized (a `Rebuild` is always accepted, even
+    /// then — it is the recovery path);
     /// [`KeywordError::ArityMismatch`] if a `Block`'s transcript count does
-    /// not match this deployment's arity, or if some segment's transcript
-    /// is not at that segment's expected next version (checked for every
-    /// segment before any of them is touched).
+    /// not match this deployment's arity; a wrapped
+    /// [`rrpir_uipir::UipirError`] if some segment's transcript is not at
+    /// its expected next version (checked for every segment before any of
+    /// them is touched); otherwise a wrapped time-travel error from
+    /// whichever segment rejected its transcript for some other reason
+    /// (e.g. a staleness/running-sum overflow) — reaching this leaves the
+    /// client desynchronized (see the module docs).
     pub fn apply(&mut self, item: &KeywordItem<S>) -> Result<(), KeywordError> {
         match item {
             KeywordItem::Rebuild {
@@ -94,12 +137,15 @@ impl<S: LweScheme> KeywordClient<S> {
                 Ok(())
             }
             KeywordItem::Block { transcripts, .. } => {
+                self.check_desynchronized()?;
                 if transcripts.len() != self.segments.len() {
                     return Err(KeywordError::ArityMismatch {
                         expected: self.segments.len(),
                         got: transcripts.len(),
                     });
                 }
+                // Cheap, read-only, atomic rejection for the common
+                // out-of-order/duplicate case, before touching anything.
                 for (seg, t) in self.segments.iter().zip(transcripts) {
                     let expected = seg.inner().version() + 1;
                     if t.version() != expected {
@@ -109,9 +155,17 @@ impl<S: LweScheme> KeywordClient<S> {
                         }));
                     }
                 }
+                // Apply for real. The version check above does not prove
+                // this cannot fail (e.g. a staleness/running-sum overflow
+                // is a distinct, deeper check) -- if it fails here, any
+                // earlier segment in this same loop has already advanced,
+                // so this client can no longer be trusted and is marked
+                // desynchronized rather than silently left half-applied.
                 for (seg, t) in self.segments.iter_mut().zip(transcripts) {
-                    seg.apply_transcript(t)
-                        .expect("version pre-checked above for every segment");
+                    if let Err(e) = seg.apply_transcript(t) {
+                        self.desynchronized = true;
+                        return Err(e.into());
+                    }
                 }
                 Ok(())
             }
@@ -137,6 +191,7 @@ impl<S: LweScheme> KeywordClient<S> {
         key: &[u8],
         rng: &mut R,
     ) -> Result<KeywordPending, KeywordError> {
+        self.check_desynchronized()?;
         let arity = self.cuckoo.arity();
         if self.segments.len() != arity {
             return Err(KeywordError::ArityMismatch {
@@ -157,7 +212,11 @@ impl<S: LweScheme> KeywordClient<S> {
         })
     }
 
+    /// The shared precondition for every finishing method below:
+    /// desynchronization first (cheapest, and the caller should rejoin
+    /// rather than trust anything else this client reports), then arity.
     fn check_answer_arity(&self, a: &KeywordAnswer) -> Result<(), KeywordError> {
+        self.check_desynchronized()?;
         if a.answers.len() != self.segments.len() {
             return Err(KeywordError::ArityMismatch {
                 expected: self.segments.len(),
@@ -171,9 +230,11 @@ impl<S: LweScheme> KeywordClient<S> {
     ///
     /// # Errors
     ///
-    /// [`KeywordError::ArityMismatch`] if `a.answers.len()` does not match
-    /// this deployment's arity; otherwise a wrapped time-travel error from
-    /// some segment.
+    /// [`KeywordError::ClientDesynchronized`] if this client's segments no
+    /// longer share one version (see the module docs — rejoin from a fresh
+    /// [`KeywordItem::Rebuild`]); [`KeywordError::ArityMismatch`] if
+    /// `a.answers.len()` does not match this deployment's arity; otherwise
+    /// a wrapped time-travel error from some segment.
     pub fn finish_current(
         &self,
         p: &KeywordPending,
@@ -215,6 +276,17 @@ impl<S: LweScheme> KeywordClient<S> {
     /// (including the floor of [`KeywordClient::reach`]), each paired with
     /// `key`'s value at that version.
     ///
+    /// # Complexity
+    ///
+    /// One `Rewind`+`Recover` per segment (`d` total, each segment's own
+    /// [`rrpir_timetravel::TimeTravelClient::history`] call), plus `O(W log
+    /// h)` cheap, LWE-free lookups for `W` = the size of the version union
+    /// and `h` = the largest per-segment history length — never `O(W)`
+    /// `Recover`s. This matches Theorem 6.1's remark that one query yields
+    /// a record's whole retained history: the version `t` only ever
+    /// selects *which* already-recovered step to report, the same way
+    /// [`KeywordClient::finish_as_of`] never re-sends the query.
+    ///
     /// # Errors
     ///
     /// As [`KeywordClient::finish_current`].
@@ -225,18 +297,30 @@ impl<S: LweScheme> KeywordClient<S> {
     ) -> Result<Vec<HistoryEntry>, KeywordError> {
         self.check_answer_arity(a)?;
 
+        // One `history()` call per segment: each already does exactly one
+        // Rewind+Recover internally and returns a step function (sorted,
+        // starting at the shared floor -- see the module docs). No further
+        // per-segment Recover happens below; every other version's value
+        // is read off these same steps.
+        let mut per_segment: Vec<Vec<(u32, Vec<u32>)>> = Vec::with_capacity(self.segments.len());
         let mut versions: BTreeSet<u32> = BTreeSet::new();
         for ((seg, pending), ans) in self.segments.iter().zip(&p.segments).zip(&a.answers) {
-            for (v, _) in seg.history(pending, ans)? {
-                versions.insert(v);
-            }
+            let steps = seg.history(pending, ans)?;
+            versions.extend(steps.iter().map(|&(v, _)| v));
+            per_segment.push(steps);
         }
 
         let mut out = Vec::with_capacity(versions.len());
         for t in versions {
-            let mut records = Vec::with_capacity(self.segments.len());
-            for ((seg, pending), ans) in self.segments.iter().zip(&p.segments).zip(&a.answers) {
-                records.push(seg.finish_as_of(pending, ans, t)?);
+            let mut records = Vec::with_capacity(per_segment.len());
+            for steps in &per_segment {
+                // The value in effect at `t`: the latest step at or before
+                // it. `idx > 0` always, because every segment's steps
+                // start at the shared floor and `t` is itself drawn from
+                // the union of all segments' own (>= floor) versions.
+                let idx = steps.partition_point(|&(v, _)| v <= t);
+                debug_assert!(idx > 0, "t must be >= every segment's floor");
+                records.push(steps[idx - 1].1.clone());
             }
             out.push((t, self.scan(p.fingerprint, &records)));
         }
