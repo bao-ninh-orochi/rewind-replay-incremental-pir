@@ -219,7 +219,14 @@ impl<S: LweScheme> Server<S> {
                 .expect("a transcript this server just produced is always canonical and in range");
         }
         if let Some((matrix, hint)) = self.service.as_mut() {
-            patch_hint(&self.params, matrix, hint, trans.entries())?;
+            // Cannot fail: every entry in `trans` names a (record, cell)
+            // this same `apply_batch` call already validated against
+            // `self.params`'s layout in the pass above. Using `?` here
+            // would risk returning `Err` *after* `D` was already
+            // mutated in place, above -- silently breaking the
+            // all-or-nothing guarantee this method documents.
+            patch_hint(&self.params, matrix, hint, trans.entries())
+                .expect("a transcript this server just produced only names cells within this layout's bounds");
         }
 
         self.version = new_version;
