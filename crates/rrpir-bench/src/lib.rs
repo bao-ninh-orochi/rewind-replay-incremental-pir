@@ -19,6 +19,7 @@
 //! | [`csv`] | [`csv::CsvSink`], one schema-checked CSV file per bench |
 //! | [`mod@env`] | [`env::RunMeta`], the `git_commit`/`machine` provenance columns |
 //! | [`error`] | [`BenchError`] |
+//! | [`eth_trace`] | [`eth_trace::parse_trace_comparisons`], the CANS-deployment comparison columns of the T6 mainnet trace |
 //! | [`measure`] | [`measure::measure`]/[`measure::Stats`], the warm-up-then-repeat timing harness |
 //! | [`staleness_build`] | [`staleness_build::GrowingStaleness`] and batch builders with exact, guaranteed entry counts (T1, F1, F2) |
 //! | [`t5_sim`] | the pure combinatorial pin-policy simulator and offline optimum (T5) |
@@ -35,6 +36,7 @@ pub mod constants;
 pub mod csv;
 pub mod env;
 pub mod error;
+pub mod eth_trace;
 pub mod measure;
 pub mod staleness_build;
 pub mod t5_sim;
