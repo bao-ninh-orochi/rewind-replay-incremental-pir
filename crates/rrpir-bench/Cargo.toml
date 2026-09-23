@@ -1,0 +1,30 @@
+[package]
+name        = "rrpir-bench"
+description = "Benchmark binaries, paper constants, and the CSV report generator"
+
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+repository.workspace   = true
+license.workspace      = true
+publish.workspace      = true
+
+# Bench targets are declared later (S6), once rrpir-bench has code to bench;
+# avoids cargo auto-discovering a `benches/` directory before its harness
+# entries exist.
+autobenches = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rrpir-lwe        = { workspace = true }
+rrpir-uipir      = { workspace = true }
+rrpir-iipir      = { workspace = true }
+rrpir-timetravel = { workspace = true }
+rrpir-keyword    = { workspace = true }
+segmented-cuckoo = { workspace = true }
+rand             = { workspace = true }
+rand_chacha      = { workspace = true }
+clap             = { workspace = true }

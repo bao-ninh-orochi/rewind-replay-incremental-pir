@@ -1,0 +1,24 @@
+[package]
+name        = "rrpir-timetravel"
+description = "Time-travel index PIR: version archive, as-of queries, history, retention, moved pins"
+
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+repository.workspace   = true
+license.workspace      = true
+publish.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rrpir-lwe   = { workspace = true }
+rrpir-uipir = { workspace = true }
+rand        = { workspace = true }
+
+[dev-dependencies]
+rrpir-iipir = { workspace = true }
+proptest    = { workspace = true }
+rand_chacha = { workspace = true }

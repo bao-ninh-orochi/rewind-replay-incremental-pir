@@ -1,0 +1,23 @@
+[package]
+name        = "rrpir-iipir"
+description = "Incremental index PIR: bottom slots, valid batches, resizing, growth without a new hint"
+
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+repository.workspace   = true
+license.workspace      = true
+publish.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rrpir-lwe   = { workspace = true }
+rrpir-uipir = { workspace = true }
+rand        = { workspace = true }
+
+[dev-dependencies]
+proptest    = { workspace = true }
+rand_chacha = { workspace = true }
