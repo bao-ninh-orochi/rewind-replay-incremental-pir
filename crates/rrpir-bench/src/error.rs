@@ -34,6 +34,10 @@ pub enum BenchError {
         /// The name that was looked up.
         name: String,
     },
+    /// [`crate::eth_trace::parse_trace_comparisons`]: a trace CSV has no
+    /// header row, is missing a needed column, or holds a non-numeric or
+    /// too-short data row.
+    TraceParseError(String),
 }
 
 impl fmt::Display for BenchError {
@@ -49,6 +53,7 @@ impl fmt::Display for BenchError {
             ),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::UnknownConfig { name } => write!(f, "unknown paper config: {name}"),
+            Self::TraceParseError(msg) => write!(f, "trace parse error: {msg}"),
         }
     }
 }
@@ -77,6 +82,7 @@ mod tests {
             BenchError::UnknownConfig {
                 name: "nope".into(),
             },
+            BenchError::TraceParseError("bad row".into()),
         ];
         let mut seen = std::collections::HashSet::new();
         for v in variants {

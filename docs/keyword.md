@@ -209,10 +209,29 @@ counts measured from the CANS 2026 deployment's 959-block mainnet
 measurement window; provenance in that file's own `PROVENANCE.md`) —
 without this crate duplicating that file or depending on `rrpir-bench`.
 
+Synthetic addresses are minted sequentially and never collide; synthetic
+balances follow `BalanceModel`
+([`workload::generator`](../crates/rrpir-keyword/src/workload/generator.rs)):
+a fresh insert balance is log-uniform over a wide magnitude range, and an
+update moves the *existing* balance by a small, log-uniform-magnitude
+signed delta rather than replacing it with an unrelated fresh number — a
+real balance change (a transfer or a gas fee) is small relative to the
+account's total, which a uniform fresh draw is not. `BalanceModel::default`'s
+exponents are calibrated empirically against `rrpir-bench`'s `t6_eth`, run
+at the default scaled store over the full 959-block mainnet window, so the
+measured mean entries/bytes per block land within the CANS 2026
+deployment's own +/-5% band of its reported `touched_cells`/`delta_bytes`
+(`BalanceModel`'s own rustdoc has the full model, the calibration run, and
+the achieved ratios — kept there rather than duplicated here, so a
+re-calibration only needs updating in one place).
+
 **Tested by**: `workload::value::tests::workload_value_codec_round_trip`
 (balance ‖ checksum round-trips; a corrupted checksum or balance byte
 decodes as `ChecksumMismatch`, never as a — silently wrong — balance);
 `workload::generator::tests::workload_block_counts_are_honoured`;
+`workload::generator::tests::balance_model_changes_few_cells_per_update`
+(the calibrated model changes only a modest share of the value bytes per
+update, nowhere near "every byte, every time"); `workload::generator::tests::generated_balances_always_encode`;
 `workload::tests::parse_block_counts_reads_the_canonical_header_shape`
 (an inline sample in the canonical file's own 8-column header shape).
 `examples/eth_getbalance.rs` runs a small end-to-end deployment against a

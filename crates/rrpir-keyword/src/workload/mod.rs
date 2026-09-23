@@ -25,7 +25,7 @@ pub mod generator;
 pub mod value;
 
 use crate::error::KeywordError;
-pub use generator::{BlockCounts, WorkloadGenerator};
+pub use generator::{BalanceModel, BlockCounts, WorkloadGenerator};
 pub use value::{MAX_BALANCE, VALUE_BYTES, decode_value, encode_value};
 
 /// Parse a mainnet trace CSV into one [`BlockCounts`] per data row, reading

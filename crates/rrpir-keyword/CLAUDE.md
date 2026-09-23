@@ -34,7 +34,7 @@ src/
              finish_current, finish_as_of, history, scan
   workload/
     value.rs      balance (96 bits) || checksum (16 bits) = 112-bit codec
-    generator.rs  WorkloadGenerator, BlockCounts
+    generator.rs  WorkloadGenerator, BlockCounts, BalanceModel
     mod.rs        parse_block_counts (reads a caller-supplied trace CSV by
                   column name; this crate carries no trace data of its own)
 lib.rs       crate docs (= README.md via include_str!) + re-exports
@@ -160,8 +160,22 @@ lib.rs       crate docs (= README.md via include_str!) + re-exports
   in any column order) rather than embedding a copy of that file here.
   Never re-add a `data/` directory or an `include_str!`ed trace to this
   crate — that duplicates the canonical copy and drifts from it.
-- `WorkloadGenerator` mints synthetic addresses/balances and clamps
-  `updates`/`deletes` to the current live population when a block's
-  requested count exceeds it (documented, not silent) — a small synthetic
-  run starts from an empty universe, unlike a real deployment's own
-  pre-existing accounts.
+- `WorkloadGenerator` mints synthetic addresses and clamps `updates`/
+  `deletes` to the current live population when a block's requested count
+  exceeds it (documented, not silent) — a small synthetic run starts from
+  an empty universe, unlike a real deployment's own pre-existing accounts.
+- **Balances follow `BalanceModel`, not a uniform draw.** A fresh insert
+  balance is log-uniform over a wide magnitude range; an update moves the
+  *existing* balance by a small, log-uniform-magnitude signed delta
+  (flipping sign rather than leaving the valid range `0 < balance <
+  2^96`) instead of replacing it with an unrelated fresh number — a real
+  balance change (a transfer or a gas fee) is small relative to the
+  account's total. `WorkloadGenerator` therefore tracks each live
+  address's *current* balance, not just the address (needed to compute
+  the next delta from). `BalanceModel::default`'s exponents are calibrated
+  empirically against `rrpir-bench`'s `t6_eth` at the default scaled store
+  over the full mainnet window, so measured entries/bytes per block land
+  within the CANS 2026 deployment's own +/-5% band (`BalanceModel`'s own
+  rustdoc has the model and the achieved ratios);
+  `tests::balance_model_changes_few_cells_per_update` pins the per-update
+  shape so a future re-calibration is a deliberate, checked change.

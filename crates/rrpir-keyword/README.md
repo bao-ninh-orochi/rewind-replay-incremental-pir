@@ -95,7 +95,7 @@ assert_eq!(
 | `wire` | [`KeywordPublic`](crate::KeywordPublic), [`KeywordItem`](crate::KeywordItem), [`KeywordQuery`](crate::KeywordQuery), [`KeywordAnswer`](crate::KeywordAnswer), [`KeywordPending`](crate::KeywordPending) |
 | `server` | [`KeywordServer`](crate::KeywordServer)`<C, S>` — `new`, `apply_block`, `answer` |
 | `client` | [`KeywordClient`](crate::KeywordClient)`<S>` — `new`, `apply`, `query`, `finish_current`, `finish_as_of`, `history` |
-| `workload` | the §9 `eth_getBalance` value codec and trace-driven per-block op generator |
+| `workload` | the §9 `eth_getBalance` value codec and trace-driven per-block op generator, with [`BalanceModel`](crate::workload::BalanceModel) calibrated against the CANS 2026 deployment's own measured transcript size |
 
 ## Status
 
