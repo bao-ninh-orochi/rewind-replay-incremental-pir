@@ -117,27 +117,38 @@ swap_usage() {
     esac
 }
 
-# Set by run_timed_capturing_rss (a global, not a `local` return value: the
+# Set by run_timed_capturing_rss (globals, not a `local` return value: the
 # wrapped command's own stdout must stream through untouched, so this
 # function cannot use a `$(...)` command-substitution return without
 # swallowing that output into the caller's variable instead of the
 # terminal/log).
 PEAK_RSS_MIB="unknown"
+# Major page faults (macOS: `time -l`'s "page faults" line, i.e. `ru_majflt`
+# -- pages the process itself had to read back from disk; NOT "page
+# reclaims"/`ru_minflt`, soft faults that never touch disk). This is the
+# criterion that actually says whether *this* process's timed regions were
+# corrupted by paging -- unlike global `vm.swapusage`, which also grows
+# when macOS pages out unrelated idle applications to make room, touching
+# none of this process's own memory or timing. "Well under 1000" is normal;
+# much higher means this step's own footprint did not fit in memory during
+# the run and its timed columns should not be trusted as-is.
+MAJOR_PAGE_FAULTS="unknown"
 
 # run_timed_capturing_rss <log-file> <cmd...> -- runs cmd under the
 # platform's `time -l`/`-v`, leaving cmd's own stdout/stderr streaming
 # through live except for `time`'s own trailing resource report, which
 # cannot be separated from cmd's stderr and is instead appended to
-# <log-file> (never the terminal). Sets $PEAK_RSS_MIB to the measured peak
-# resident set size in MiB, or "unknown" if it could not be determined;
+# <log-file> (never the terminal). Sets $PEAK_RSS_MIB and
+# $MAJOR_PAGE_FAULTS from that report (each "unknown" if not found);
 # returns cmd's own exit code.
 run_timed_capturing_rss() {
     local log_file=$1
     shift
-    local time_err rc
+    local time_err rc os
     time_err="$(mktemp "${TMPDIR:-/tmp}/rrpir-time.XXXXXX")"
+    os="$(uname -s)"
     set +e
-    case "$(uname -s)" in
+    case "$os" in
         Darwin) /usr/bin/time -l "$@" 2>"$time_err" ;;
         Linux)  /usr/bin/time -v "$@" 2>"$time_err" ;;
         *)      "$@" 2>"$time_err" ;;
@@ -145,11 +156,24 @@ run_timed_capturing_rss() {
     rc=$?
     set -e
     cat "$time_err" >> "$log_file"
-    PEAK_RSS_MIB="$(awk '
-        /maximum resident set size/ { printf "%d", $1/1048576; found=1 }
-        /Maximum resident set size/ { split($0, a, ":"); gsub(/[^0-9]/, "", a[2]); printf "%d", a[2]/1024; found=1 }
-        END { if (!found) print "unknown" }
-    ' "$time_err")"
+    # Parsed per OS, never by a single pattern guessing the format: GNU
+    # time -v's "Minor (reclaiming a frame) page faults" line also contains
+    # the substring "page faults", so a format-agnostic `/page faults/`
+    # pattern would misfire on it too.
+    case "$os" in
+        Darwin)
+            PEAK_RSS_MIB="$(awk '/maximum resident set size/{printf "%d", $1/1048576; found=1} END{if(!found) print "unknown"}' "$time_err")"
+            MAJOR_PAGE_FAULTS="$(awk '/page faults/{printf "%d", $1; found=1} END{if(!found) print "unknown"}' "$time_err")"
+            ;;
+        Linux)
+            PEAK_RSS_MIB="$(awk -F': ' '/Maximum resident set size/{gsub(/[^0-9]/,"",$2); printf "%d", $2/1024; found=1} END{if(!found) print "unknown"}' "$time_err")"
+            MAJOR_PAGE_FAULTS="$(awk -F': ' '/Major \(requiring I\/O\) page faults/{gsub(/[^0-9]/,"",$2); printf "%d", $2; found=1} END{if(!found) print "unknown"}' "$time_err")"
+            ;;
+        *)
+            PEAK_RSS_MIB="unknown"
+            MAJOR_PAGE_FAULTS="unknown"
+            ;;
+    esac
     rm -f "$time_err"
     return $rc
 }

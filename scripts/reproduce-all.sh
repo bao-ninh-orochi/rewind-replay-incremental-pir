@@ -7,15 +7,19 @@
 # results/report/. Before each step, prints that step's expected
 # wall-clock on the development machine (see REPRODUCIBILITY.md for the
 # measured figures from the one full run this repository's history
-# records); after each step, prints and logs its actual wall-clock,
-# vm.swapusage before and after (macOS; best-effort on other platforms, see
-# scripts/lib.sh's swap_usage), and peak RSS (via /usr/bin/time -l/-v) to
-# $RRPIR_RESULTS_DIR/reproduce-all.log -- a step whose measured operation
-# does not fit in memory pages to disk, which invalidates its own timed
-# columns (this repository's history includes exactly that at paper scale;
-# see REPRODUCIBILITY.md's memory notes). A step whose swap grows by more
-# than $SWAP_GROWTH_WARN_MB gets an explicit warning. Because /usr/bin/time
-# cannot separate its own report from the wrapped command's stderr, that
+# records); after each step, prints and logs its actual wall-clock, peak
+# RSS, major page faults, and vm.swapusage before/after (via
+# /usr/bin/time -l/-v and scripts/lib.sh's swap_usage) to
+# $RRPIR_RESULTS_DIR/reproduce-all.log. Major page faults -- pages *this*
+# step's own process had to read back from disk -- are the criterion that
+# says whether its timed columns were corrupted by paging (this
+# repository's history includes exactly that at paper scale; see
+# REPRODUCIBILITY.md's memory notes); a step whose major faults exceed
+# $MAJOR_FAULTS_WARN gets an explicit warning. Global vm.swapusage is
+# logged too, for context, but is *not* the judging criterion by itself:
+# it also grows when macOS pages out unrelated idle applications to make
+# room, which touches none of this step's own memory or timing. Because
+# /usr/bin/time cannot separate its own report from the wrapped command's stderr, that
 # report (only) is deferred to the log file rather than echoed live; the
 # command's own stdout/stderr otherwise stream through exactly as before.
 #
@@ -93,16 +97,19 @@ step_eta() {
     esac
 }
 
-# Swap growth past this many MB, over one step, gets an explicit WARNING
-# line in the log (a step's timed columns may be corrupted by paging --
-# this repository's own history includes exactly that; see
-# REPRODUCIBILITY.md). A trip-wire for a human to notice, not itself proof
-# either way: check the actual before/after figures this step logged.
-SWAP_GROWTH_WARN_MB=300
+# A step's own major page faults (ru_majflt: pages *this* process had to
+# read back from disk) past this count gets an explicit WARNING -- unlike
+# global vm.swapusage (still logged, for context), which also grows when
+# macOS pages out unrelated idle applications to make room, touching none
+# of this step's own memory or timing. "Well under 1000" is normal; this
+# threshold is deliberately generous (a trip-wire for a human to look
+# closer, not a hard correctness bound) -- see REPRODUCIBILITY.md's memory
+# notes for what a genuinely corrupted step looked like.
+MAJOR_FAULTS_WARN=1000
 
 # Run one step, timed, with its ETA printed first, and its actual
-# wall-clock, peak RSS, and vm.swapusage before/after logged after. "$@" is
-# the command; $1/$2 are this step's id/description.
+# wall-clock, peak RSS, major page faults, and vm.swapusage before/after
+# logged after. "$@" is the command; $1/$2 are this step's id/description.
 run_step() {
     local id=$1 desc=$2
     shift 2
@@ -120,33 +127,28 @@ run_step() {
     swap_after="$(swap_usage)"
     {
         echo "[$id] peak RSS: ${PEAK_RSS_MIB} MiB"
-        echo "[$id] vm.swapusage after:  $swap_after"
+        echo "[$id] major page faults: ${MAJOR_PAGE_FAULTS}"
+        echo "[$id] vm.swapusage after:  $swap_after (context only -- see the major-page-fault warning, if any, for whether THIS step paged)"
         printf '%s: %dm%02ds\n' "$id" "$((elapsed / 60))" "$((elapsed % 60))"
     } | tee -a "$LOG_FILE"
-    swap_growth_warning "$id" "$swap_before" "$swap_after"
+    major_faults_warning "$id" "$MAJOR_PAGE_FAULTS"
     if [[ $rc -ne 0 ]]; then
         die "[$id] failed (exit $rc) -- see $LOG_FILE"
     fi
 }
 
-# Parses "used = <N>.<NN>M" out of a swap_usage() string (macOS's own
-# format; a no-op, silently, on any other format -- best-effort, never a
-# reason to fail the run) and warns if it grew by more than
-# $SWAP_GROWTH_WARN_MB between two readings.
-swap_growth_warning() {
-    local id=$1 before=$2 after=$3
-    local before_mb after_mb
-    before_mb="$(echo "$before" | sed -n 's/.*used = \([0-9.]*\)M.*/\1/p')"
-    after_mb="$(echo "$after" | sed -n 's/.*used = \([0-9.]*\)M.*/\1/p')"
-    if [[ -z "$before_mb" || -z "$after_mb" ]]; then
+# Warns if a step's own major page faults exceed $MAJOR_FAULTS_WARN. A
+# no-op if the count could not be determined (never a reason to fail).
+major_faults_warning() {
+    local id=$1 faults=$2
+    if [[ "$faults" == "unknown" ]]; then
         return 0
     fi
-    local grown
-    grown="$(awk -v b="$before_mb" -v a="$after_mb" 'BEGIN{printf "%d", a-b}')"
-    if [[ "$grown" -gt "$SWAP_GROWTH_WARN_MB" ]]; then
-        warn "[$id] vm.swapusage grew by ${grown} MB during this step -- this step's timed" \
-             "columns may be corrupted by paging; see REPRODUCIBILITY.md's memory notes" \
-             "before trusting them, and consider re-running this step alone on a quieter machine."
+    if [[ "$faults" -gt "$MAJOR_FAULTS_WARN" ]]; then
+        warn "[$id] ${faults} major page faults (pages read back from disk) -- this step's own" \
+             "footprint did not fit in memory during the run; its timed columns should not be" \
+             "trusted as measured. Reduce this bench's memory (see REPRODUCIBILITY.md's memory" \
+             "notes) and re-run this step alone."
     fi
 }
 
