@@ -6,10 +6,11 @@ client `ArchiveIndex` (running sums `P_{j,κ}(t)`, Eq. (4)), and
 pins), generic over the small `IndexReader` trait so Theorem 6.1 applies
 uniformly to §4's construction and to `rrpir-iipir` (§5) over it.
 
-Status: implemented (S4), against `rrpir-uipir`'s `Client<S>` only.
-`rrpir-iipir`'s `IncClient<S>` is a dev-dependency of this crate but
-unused so far — a follow-up adds the tests that exercise it, still
-through `IndexReader` alone, once that crate implements the trait.
+Status: implemented (S4 + S4b), against both `IndexReader`s this repo
+has: `rrpir-uipir::Client<S>` (§4) and `rrpir-iipir::IncClient<S>` (§5).
+`tests/over_iipir.rs` exercises the latter — `⊥` decoding at every
+version, and a resize or an append-rows growth mid-window — through the
+exact same `TimeTravelClient` code as §4, never a special case.
 
 ## File map
 
@@ -58,6 +59,19 @@ src/
   safe to run through it (queries, pin moves, resize/growth) and which
   are not (transcripts — always go through
   `TimeTravelClient::apply_transcript`).
+- **An IIPIR resize or growth never advances `inner.version()`.**
+  `rrpir_iipir::IncClient::apply` on a `StreamItem::Resize`/`Grow` changes
+  only the inner client's layout (and, for a resize, its hint and pin),
+  never its tracked version — only the batch's own `StreamItem::Batch`
+  does that — which is exactly why the two go through `inner_mut()`
+  directly rather than through `apply_transcript` (see the invariant
+  above): routing a `Resize`/`Grow` through `apply_transcript` instead
+  would trip the `Desynchronized` check on the *next* real transcript, not
+  fail cleanly at the resize itself. A resize is the §6.3 "moved pin" case
+  (`docs/time-travel.md`): the archive index needs no special handling for
+  it at all, since it names records, not positions, and a resize changes
+  no record's value (tests: `tests/over_iipir.rs::resize_inside_window`,
+  `growth_inside_window`).
 - **`ArchiveIndex::prune_before` never rebases a stored value, only drops
   points strictly before the new floor.** The single collapsed point left
   at `floor` keeps exactly the numeric value the last surviving point
@@ -98,5 +112,13 @@ src/
   workload back to a sparse one without keeping that assertion honest —
   confirmed by re-running a local `combine` sign flip (`checked_sub` →
   `checked_add`) and seeing all three tests fail immediately.
+  `tests/over_iipir.rs::theorem_6_1_over_iipir_every_version` carries the
+  same idea over the IIPIR, plus two *directional* non-vacuity counters a
+  fraction alone cannot see: some checked `(slot, t)` pairs must be `⊥` at
+  `t` but live at `cur`, and some the reverse — guaranteed deterministically
+  by two reserved slots with a one-shot die/born transition each, not left
+  to chance (a generic allocating `Insert` can resurrect any freed slot
+  given enough rounds, which is what a first draft without the reservation
+  found the hard way).
 - No `unsafe`; no panics on caller input (typed `TtError`); measured code
   stays single-threaded, non-SIMD.
