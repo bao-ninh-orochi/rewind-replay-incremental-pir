@@ -10,7 +10,7 @@
 //! any two retained versions is then a difference of two lookups
 //! (Eq. (4)): `F_{t1→t2}[j][κ] = P_{j,κ}(t2) − P_{j,κ}(t1)`.
 //!
-//! # Why a running sum can never overflow for a real history
+//! # Why a running sum can never leave `(−p,p)` for a real history
 //!
 //! `P(t)` looks like an unbounded accumulator — many oscillations of a
 //! cell could, naively, seem to make it drift arbitrarily far from zero.
@@ -19,15 +19,20 @@
 //! sum telescopes exactly to `D_t[κ] − D_base[κ]`, the difference of two
 //! values that are themselves always in `[0,p)` — precisely
 //! Remark 4.2's argument, applied to the index's base instead of a pin.
-//! So every *individual* stored point, and every difference this module
-//! computes from two of them, is mathematically guaranteed to fit well
-//! within `i32`, no matter how many versions or oscillations separate
-//! them. The only way to break this is to feed [`ArchiveIndex::ingest`] a
-//! transcript sequence that is *not* such a history — which is exactly
-//! the untrusted input [`crate::TimeTravelClient::join`] accepts from a
-//! caller — so every arithmetic step here is still `checked_*` and
-//! reports [`crate::TtError::RunningSumOverflow`] rather than wrapping or
-//! panicking (ONR-005), even though the honest path never triggers it.
+//! So every *individual* stored point is mathematically guaranteed to
+//! stay within `(−p,p)` — a far tighter bound than `i32`'s own range —
+//! no matter how many versions or oscillations separate it from the
+//! base. [`ArchiveIndex::ingest`] enforces exactly that bound (the same
+//! one [`rrpir_uipir::Staleness::apply`] enforces on `F`), not merely
+//! `i32` overflow: two individually canonical transcripts can still
+//! combine into a running sum outside `(−p,p)` while never approaching
+//! `i32`'s limits, and only a transcript sequence that is *not* an
+//! honest history of one database can produce that — exactly the
+//! untrusted input [`crate::TimeTravelClient::join`] accepts from a
+//! caller. Every arithmetic step here is `checked_*` and reports
+//! [`crate::TtError::RunningSumOutOfRange`] rather than wrapping or
+//! panicking (ONR-005), rejecting atomically, even though the honest
+//! path never triggers it.
 //!
 //! # Design / architecture
 //!
@@ -95,11 +100,12 @@ impl ArchiveIndex {
     /// [`TtError::VersionMismatch`] if `t.version() != self.latest()+1` —
     /// transcripts must be ingested in order, one version at a time; any
     /// [`rrpir_uipir::UipirError`] from [`Transcript::validate`] (wrapped
-    /// in [`TtError::Uipir`]); [`TtError::RunningSumOverflow`] if folding
-    /// an entry would overflow `i32` (see the module docs — unreachable
-    /// for an honest transcript sequence, but `t` crosses a trust
-    /// boundary here, so it is a typed error, never a panic, ONR-005). On
-    /// any error the index is left completely unchanged.
+    /// in [`TtError::Uipir`]); [`TtError::RunningSumOutOfRange`] if
+    /// folding an entry would push a running sum outside `(−p,p)` (see
+    /// the module docs — unreachable for an honest transcript sequence,
+    /// but `t` crosses a trust boundary here, so it is a typed error,
+    /// never a panic, ONR-005). On any error the index is left completely
+    /// unchanged.
     pub fn ingest(&mut self, t: &Transcript, b: &TranscriptBounds) -> Result<(), TtError> {
         let expected = self.latest + 1;
         if t.version() != expected {
@@ -109,10 +115,18 @@ impl ArchiveIndex {
             });
         }
         t.validate(b)?;
+        let modulus: i64 = 1i64 << u64::from(b.plaintext_bits);
 
-        // Pass 1: compute every new running sum and check for overflow
-        // before writing anything (ONR-005 atomicity, mirroring
-        // rrpir_uipir::Staleness::apply's own two-pass structure).
+        // Pass 1: compute every new running sum and check it stays
+        // within (-p,p) -- the same bound rrpir_uipir::Staleness::apply
+        // enforces on F, since P(t) telescopes to a real cell difference
+        // for any honest history (see the module docs) -- before writing
+        // anything (ONR-005 atomicity, mirroring Staleness::apply's own
+        // two-pass structure). This is strictly tighter than an `i32`
+        // overflow check: two individually canonical transcripts (each
+        // with |delta| < p) can still sum to something within `i32` but
+        // outside `(-p,p)`, which no consistent single-database history
+        // could ever produce.
         let mut updates = Vec::with_capacity(t.entries().len());
         for e in t.entries() {
             let prior = self
@@ -123,7 +137,8 @@ impl ArchiveIndex {
                 .map_or(0, |&(_, p)| p);
             let sum = prior
                 .checked_add(e.delta)
-                .ok_or(TtError::RunningSumOverflow {
+                .filter(|s| i64::from(*s).abs() < modulus)
+                .ok_or(TtError::RunningSumOutOfRange {
                     record: e.record,
                     cell: e.cell,
                 })?;
@@ -150,9 +165,12 @@ impl ArchiveIndex {
     /// # Errors
     ///
     /// [`TtError::VersionOutOfReach`] if `t` is outside `[base(),
-    /// latest()]`; [`TtError::RunningSumOverflow`] if a difference
+    /// latest()]`; [`TtError::RunningSumOutOfRange`] if a difference
     /// overflows `i32` (see the module docs — reachable only from an
-    /// inconsistent archive).
+    /// inconsistent archive; [`ArchiveIndex::ingest`] already bounds each
+    /// individual stored point to `(−p,p)`, so this is a coarser,
+    /// belt-and-suspenders guard on their difference, not the primary
+    /// defence).
     pub fn suffix(&self, record: u32, t: u32) -> Result<Vec<(u32, i32)>, TtError> {
         if t < self.base || t > self.latest {
             return Err(TtError::VersionOutOfReach {
@@ -170,7 +188,7 @@ impl ArchiveIndex {
             let p_k = value_at(pts, self.latest);
             let diff = p_k
                 .checked_sub(p_t)
-                .ok_or(TtError::RunningSumOverflow { record, cell })?;
+                .ok_or(TtError::RunningSumOutOfRange { record, cell })?;
             if diff != 0 {
                 out.push((cell, diff));
             }
@@ -247,10 +265,14 @@ impl ArchiveIndex {
             .sum()
     }
 
-    /// Approximate resident memory: the payload size of every stored
-    /// point, ignoring hash-map bucket overhead — a lower bound, good
-    /// enough to compare against `|hint|+|F|` (paper §6, "when time
-    /// travel is worth it").
+    /// The payload of the stored points only (`points() *
+    /// size_of::<(u32, i32)>()`) — **not** an estimate of this
+    /// structure's total resident memory: it excludes both
+    /// `HashMap`s' own bucket/capacity overhead entirely. A lower bound,
+    /// good enough to compare against `|hint|+|F|` (paper §6, "when time
+    /// travel is worth it"), but a benchmark reporting "index memory"
+    /// should say so explicitly rather than presenting this number as
+    /// the whole picture.
     pub fn memory_bytes(&self) -> usize {
         self.points() * std::mem::size_of::<(u32, i32)>()
     }
@@ -476,5 +498,70 @@ mod tests {
             "a cell whose carried value is 0 at the floor keeps no point at all"
         );
         assert!(idx.change_versions(0).is_empty());
+    }
+
+    /// A single-entry, single-byte-varint transcript (`docs/transcript-format.md`):
+    /// `RRT1`, `version`, `group_count=1`, `record_gap=record` (first
+    /// group), `cell_count=1`, `cell_gap=cell` (first in group),
+    /// `zigzag(delta)`. Every field here is assumed small enough to fit
+    /// one varint byte -- true for every value this test suite uses.
+    /// `Transcript` has no public constructor (by design, see
+    /// `rrpir_uipir::transcript`'s module docs), so this is how a test
+    /// builds one that does *not* come from a single consistent server's
+    /// own trajectory -- exactly the untrusted shape `TimeTravelClient::join`
+    /// must defend against.
+    fn one_entry_transcript(
+        version: u32,
+        record: u32,
+        cell: u32,
+        delta: i32,
+        bounds: &TranscriptBounds,
+    ) -> Transcript {
+        assert!(version < 128 && record < 128 && cell < 128);
+        let zigzag: u32 = if delta >= 0 {
+            (delta as u32) * 2
+        } else {
+            (delta.unsigned_abs()) * 2 - 1
+        };
+        assert!(zigzag < 128, "helper only supports single-byte varints");
+        let mut bytes = b"RRT1".to_vec();
+        bytes.extend_from_slice(&[version as u8, 1, record as u8, 1, cell as u8, zigzag as u8]);
+        rrpir_uipir::decode(&bytes, bounds).unwrap()
+    }
+
+    /// C2: two transcripts, each individually canonical (`|delta| < p`,
+    /// so each passes `Transcript::validate` on its own) and each well
+    /// within `i32`, can still combine into a running sum that leaves
+    /// `(-p,p)` -- something no single consistent database's history
+    /// could ever produce (see the module docs). `ingest` must reject the
+    /// second one atomically, not merely guard against `i32` overflow.
+    #[test]
+    fn ingest_rejects_a_running_sum_outside_the_plaintext_range_even_within_i32() {
+        let bounds = TranscriptBounds {
+            num_records: 1,
+            record_cells: 1,
+            plaintext_bits: 3, // p = 8
+        };
+        let t1 = one_entry_transcript(1, 0, 0, 7, &bounds); // P(1) = 7, within (-8,8)
+        let t2 = one_entry_transcript(2, 0, 0, 7, &bounds); // individually valid: |7| < 8
+
+        let mut idx = ArchiveIndex::new(0);
+        idx.ingest(&t1, &bounds).unwrap();
+        // Cumulatively P(2) = 14, which leaves (-8,8) while staying
+        // trivially within i32 -- rejected, atomically.
+        assert_eq!(
+            idx.ingest(&t2, &bounds).unwrap_err(),
+            TtError::RunningSumOutOfRange { record: 0, cell: 0 }
+        );
+        assert_eq!(
+            idx.latest(),
+            1,
+            "a rejected ingest must not change the index"
+        );
+        assert_eq!(
+            idx.change_versions(0),
+            vec![1],
+            "the rejected entry must leave no trace at all, not even a partial point"
+        );
     }
 }

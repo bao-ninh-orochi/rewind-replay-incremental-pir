@@ -146,20 +146,33 @@ impl<C: IndexReader> TimeTravelClient<C> {
     ///
     /// # Errors
     ///
-    /// Any error `inner`'s own [`IndexReader::apply_transcript`] returns
-    /// — the primary, untrusted-input boundary, checked first, so on
-    /// error neither `inner` nor the index changes. (The index's own
+    /// [`TtError::Desynchronized`] if `index.latest() != inner.version()`
+    /// — checked first, before either side is touched. This can only
+    /// happen if a caller advanced `inner` directly through
+    /// [`TimeTravelClient::inner_mut`] (e.g. calling its own
+    /// `apply_transcript`) instead of coming through this method; see
+    /// that method's doc comment for which operations are safe to run
+    /// through it instead. Otherwise, any error `inner`'s own
+    /// [`IndexReader::apply_transcript`] returns — the untrusted-input
+    /// boundary, checked next, so on error neither `inner` nor the index
+    /// changes. (Given both checks pass, the index's own
     /// [`ArchiveIndex::ingest`] call that follows validates against the
-    /// exact same bounds and expects the exact same next version, so —
-    /// given `inner` just accepted `t` — it cannot itself fail; see the
-    /// module docs' invariant.)
+    /// exact same bounds and expects the exact same next version, so it
+    /// cannot itself fail; see the module docs' invariant.)
     pub fn apply_transcript(&mut self, t: &Transcript) -> Result<(), TtError> {
+        let index_latest = self.index.latest();
+        let inner_version = self.inner.version();
+        if index_latest != inner_version {
+            return Err(TtError::Desynchronized {
+                index_latest,
+                inner_version,
+            });
+        }
         self.inner.apply_transcript(t)?;
         let bounds = self.bounds();
         self.index.ingest(t, &bounds).expect(
-            "inner.apply_transcript just accepted t at the version and bounds \
-             the index expects too (index.latest() == inner.version() is an \
-             invariant maintained only by this method), so ingest cannot fail",
+            "checked index.latest() == inner.version() above, and inner.apply_transcript \
+             just accepted t at that same version under the same bounds, so ingest cannot fail",
         );
         Ok(())
     }
@@ -169,8 +182,21 @@ impl<C: IndexReader> TimeTravelClient<C> {
         &self.inner
     }
 
-    /// The wrapped index-PIR client, mutably — for pin moves, resizes, or
-    /// anything else the concrete client offers beyond [`IndexReader`].
+    /// The wrapped index-PIR client, mutably. Safe to use for anything
+    /// that does not advance `inner`'s tracked version on its own:
+    /// drawing/finishing queries, pin moves
+    /// (`move_pin_by_patch`/`move_pin_by_download`), and — for an
+    /// incremental client — resize or row-growth events, none of which
+    /// change `version()`.
+    ///
+    /// **Never call `inner`'s own `apply_transcript` through this
+    /// method.** Every transcript must go through
+    /// [`TimeTravelClient::apply_transcript`] instead, which advances
+    /// `inner` and the archive index together; advancing `inner` alone
+    /// desynchronizes them, and the *next* call to
+    /// [`TimeTravelClient::apply_transcript`] will report
+    /// [`TtError::Desynchronized`] rather than silently miscounting
+    /// versions (or, before that check existed, panicking).
     pub fn inner_mut(&mut self) -> &mut C {
         &mut self.inner
     }
@@ -320,7 +346,7 @@ fn combine(
         let entry = merged.entry(cell).or_insert(0);
         *entry = entry
             .checked_sub(delta)
-            .ok_or(TtError::RunningSumOverflow { record, cell })?;
+            .ok_or(TtError::RunningSumOutOfRange { record, cell })?;
     }
     Ok(merged.into_iter().filter(|&(_, d)| d != 0).collect())
 }
@@ -361,6 +387,47 @@ mod tests {
             .unwrap();
         tt.apply_transcript(&trans).unwrap();
         assert_eq!(tt.reach(), 0..=1);
+        assert_eq!(tt.inner().version(), 1);
+    }
+
+    /// C1: `inner_mut()` is public, so a caller can advance `inner`
+    /// directly instead of through `TimeTravelClient::apply_transcript`,
+    /// desynchronizing `index.latest()` from `inner.version()`. The next
+    /// `apply_transcript` call must report this as a typed error, not
+    /// panic in the `.expect()` that assumes the two stay in lockstep.
+    #[test]
+    fn direct_inner_apply_is_reported_not_panicking() {
+        let (mut server, public) = deploy();
+        let client = Client::<Frodo>::new(&public, 0);
+        let mut tt = TimeTravelClient::new(client);
+
+        let trans1 = server
+            .apply_batch(&[Update {
+                index: 0,
+                value: vec![1, 1],
+            }])
+            .unwrap();
+        // Bypass TimeTravelClient::apply_transcript entirely: the index
+        // never learns about trans1, but inner does.
+        tt.inner_mut().apply_transcript(&trans1).unwrap();
+        assert_eq!(tt.inner().version(), 1);
+
+        let trans2 = server
+            .apply_batch(&[Update {
+                index: 1,
+                value: vec![2, 2],
+            }])
+            .unwrap();
+        assert_eq!(
+            tt.apply_transcript(&trans2),
+            Err(TtError::Desynchronized {
+                index_latest: 0,
+                inner_version: 1
+            }),
+            "must report the desync as a typed error instead of panicking \
+             in the index.ingest().expect(...)"
+        );
+        // The rejection must not have mutated anything further.
         assert_eq!(tt.inner().version(), 1);
     }
 
