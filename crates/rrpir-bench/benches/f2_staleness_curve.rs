@@ -56,7 +56,7 @@ use rrpir_bench::env::RunMeta;
 use rrpir_bench::measure::{Stats, measure};
 use rrpir_bench::staleness_build::{GrowingStaleness, Spread, log_grid};
 use rrpir_bench::workload::{random_records, seeded_rng};
-use rrpir_lwe::{Database, LweScheme, Setup, answer, query, random_seed, recover, setup};
+use rrpir_lwe::{Database, LweScheme, Setup, answer, query, random_seed, recover, setup_parallel};
 use rrpir_uipir::{Server, Staleness, TranscriptBounds, replay, rewind, rewind_restricted};
 use std::hint::black_box;
 
@@ -129,11 +129,14 @@ fn run<S: LweScheme>(
     let db = Database::from_records(layout, &records, config.plaintext_bits())?;
     let seed = random_seed(&mut rng);
 
-    // Setup: the one expensive, untimed operation, run exactly once; each
-    // spread below gets its own Server built from a clone of the resulting
-    // pieces, rather than re-running Setup (module docs, Setup's dominant
-    // Theta(rho*n*omega) cost is paid only once).
-    let bundle = setup::<S>(config, db, seed)?;
+    // Setup: the one expensive, untimed operation, run exactly once, and
+    // never timed by this bench -- so, unlike a bench that measures Setup
+    // itself, using the multi-threaded (bit-identical) setup_parallel here
+    // is exactly the "bench preamble" case that function exists for, and
+    // meaningfully speeds up the paper-scale configs. Each spread below
+    // gets its own Server built from a clone of the resulting pieces,
+    // rather than re-running Setup.
+    let bundle = setup_parallel::<S>(config, db, seed)?;
 
     // Self-check #1 (outside every timer): a fresh, un-rewound round trip
     // against the known initial record, at c=0.
