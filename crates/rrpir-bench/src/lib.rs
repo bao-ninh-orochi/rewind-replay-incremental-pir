@@ -6,8 +6,7 @@
 //! and the `eth_getBalance` workload) as a set of `clap`-parsed benchmark
 //! binaries that write CSV under `results/`, plus the analytic
 //! paper-constants module (`docs/paper-numbers.md`, ID `N0`) and a report
-//! generator (not yet implemented) that will turn the CSVs into the paper's
-//! tables.
+//! generator ([`report`]) that turns the CSVs into the paper's tables.
 //!
 //! # Module map
 //!
@@ -21,6 +20,7 @@
 //! | [`error`] | [`BenchError`] |
 //! | [`eth_trace`] | [`eth_trace::parse_trace_comparisons`], the CANS-deployment comparison columns of the T6 mainnet trace |
 //! | [`measure`] | [`measure::measure`]/[`measure::Stats`], the warm-up-then-repeat timing harness |
+//! | [`report`] | [`report::build_report`], the CSV-to-Markdown/LaTeX report generator (ID → table map: `docs/paper-numbers.md`) |
 //! | [`staleness_build`] | [`staleness_build::GrowingStaleness`] and batch builders with exact, guaranteed entry counts (T1, F1, F2) |
 //! | [`t5_sim`] | the pure combinatorial pin-policy simulator and offline optimum (T5) |
 //! | [`throughput`] | [`throughput::answer_bytes`], the cells-vs-logical byte counts behind `Answer`'s GB/s columns |
@@ -38,6 +38,7 @@ pub mod env;
 pub mod error;
 pub mod eth_trace;
 pub mod measure;
+pub mod report;
 pub mod staleness_build;
 pub mod t5_sim;
 pub mod throughput;

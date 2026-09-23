@@ -82,7 +82,9 @@ impl CsvSink {
 
 /// `$RRPIR_RESULTS_DIR`, defaulting to `results/` (relative to the current
 /// directory, which `scripts/*.sh` always set to the workspace root).
-fn results_dir() -> PathBuf {
+/// `pub`: `crate::report`'s binary reads the same variable, to find the
+/// CSVs a prior bench run wrote, rather than duplicating this lookup.
+pub fn results_dir() -> PathBuf {
     std::env::var("RRPIR_RESULTS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("results"))
