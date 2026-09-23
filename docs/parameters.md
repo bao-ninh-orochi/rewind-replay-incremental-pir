@@ -21,10 +21,22 @@ in `noise.rs`) — none is hand-typed.
 fails iff the noise `⟨e, D[:,x]⟩` reaches `Δ/2`. Target: per-query failure
 `≤ 2^-κ`, `κ = 40` by default (`DEFAULT_KAPPA`), union-bounded over the
 `cells_decoded` cells one query decodes (`w` for a plain index-PIR read):
-each cell gets budget `δ_cell ≤ 2^-(κ+1)/cells_decoded` — the `+1` because
-this crate does not split the budget with a second layer the way the
-keyword layer (`rrpir-keyword`, §7) will (which takes half, `κ+1`, leaving
-the other half for the filter's own false-positive rate).
+each cell gets the **full** budget `δ_cell ≤ 2^-κ/cells_decoded` — a plain
+index-PIR read has exactly one failure source (decoding), so `κ` is not
+split with anything else here. `index_pir_params` passes `kappa` straight
+through to `max_plaintext_bits` unchanged (no `+1`).
+
+A future keyword layer (S5, `rrpir-keyword`) built on a filter (e.g. a
+segmented cuckoo filter) would instead have *two* failure sources sharing
+one `κ`-bit target: this index-decode term, and the filter's own
+fingerprint-collision term. Splitting the budget in half there
+(`κ+1` for the index term, i.e. `δ_cell ≤ 2^-(κ+1)/cells_decoded`, leaving
+the other half of the budget for the filter) is exactly why
+`max_plaintext_bits`/`meets_budget` take `log2_delta` as a plain argument
+rather than hardcoding `κ` or `κ+1`: each layer supplies its own budget
+share through that argument (and its own row/cell-count geometry through
+the `Geometry` closure), and this crate's own `index_pir_params` is simply
+the caller that supplies the full, unsplit `κ`.
 
 `max_plaintext_bits` (`noise.rs`) returns the largest `pb ∈ [1,16]` meeting
 this at a given `(rows, cells_decoded)`, re-evaluating the geometry at each

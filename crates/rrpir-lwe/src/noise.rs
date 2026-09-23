@@ -1,9 +1,12 @@
 // PORTED-FROM: IKPIR crates/ikpir-common/src/pir_params.rs @ fcfb2b5 (Apache-2.0)
 // Changed: retargeted from IKPIR's segmented-cuckoo-filter geometry
 // (`arity`, `bucket_size`, `fingerprint_bits`, `value_bits`) to plain
-// index-PIR geometry (this crate has no keyword/filter layer): the
-// per-cell budget is `2^-(kappa+1) / cells_decoded` directly, with no
-// `arity` division. The two tail-bound formulas
+// index-PIR geometry (this crate has no keyword/filter layer, so there is
+// no fingerprint-collision term to share the budget with): the per-cell
+// budget is the full `2^-kappa / cells_decoded` directly, with no `arity`
+// division and no budget split (a later keyword layer, with its own
+// filter failure term, is what would need `kappa+1`). The two tail-bound
+// formulas
 // (`frodo_max_plaintext_bits`/`simple_max_plaintext_bits`) are kept, and
 // generalized into one `LweScheme`-generic `max_plaintext_bits` via
 // `LweScheme::log2_cell_failure_bound`.
