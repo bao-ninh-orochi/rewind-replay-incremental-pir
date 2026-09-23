@@ -1,7 +1,7 @@
 # Rewind and Replay: incremental and time-travel PIR
 
 Rust implementation of the CT-RSA 2027 paper "Rewind and Replay: Simple,
-Practical Incremental PIR Enabling Time Travel" (`paper/main/main.tex`).
+Practical Incremental PIR Enabling Time Travel".
 
 ## What the paper does
 
@@ -64,7 +64,7 @@ turn the paper's asymptotic claims into measurements; see
 rewind-replay-incremental-pir/
   Cargo.toml Cargo.lock rust-toolchain.toml (1.98.1) rustfmt.toml deny.toml
   LICENSE (Apache-2.0)  NOTICE  README.md  CLAUDE.md  CONTRIBUTING.md  SECURITY.md
-  REPRODUCIBILITY.md  .gitignore  .github/workflows/ci.yml
+  .gitignore  .github/workflows/ci.yml
   crates/
     rrpir-lwe          §4.1    base LWE schemes: Setup/Query/Answer/Recover, the
                                 entry-level hint patch, noise-budget selection
@@ -251,9 +251,7 @@ them; `scripts/smoke.sh` runs every bench at a tiny configuration in
 minutes, for a fast end-to-end sanity check that is not itself a
 correctness test. Every number the paper needs, its stable ID, and the
 script that produces it are listed in
-[`docs/paper-numbers.md`](docs/paper-numbers.md); how to reproduce each
-one end to end (commands, expected output files, expected wall-clock) is
-in [`REPRODUCIBILITY.md`](REPRODUCIBILITY.md).
+[`docs/paper-numbers.md`](docs/paper-numbers.md).
 
 ## License
 
