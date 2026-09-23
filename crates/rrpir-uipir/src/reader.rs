@@ -58,6 +58,11 @@ pub trait IndexReader {
     fn plaintext_bits(&self) -> u32;
     /// `w`, cells per record.
     fn record_cells(&self) -> u32;
+    /// `N̂`, the current record capacity. Grows with row growth (Remark
+    /// 5.3) — a time-travel client validating an archive transcript for a
+    /// newly joining client needs the *current* value, not a value
+    /// cached at construction time.
+    fn num_records(&self) -> u32;
 
     /// `StalenessUpdate`: fold `t` into `F`, advancing the version.
     fn apply_transcript(&mut self, t: &Transcript) -> Result<(), UipirError>;
@@ -102,6 +107,10 @@ impl<S: rrpir_lwe::LweScheme> IndexReader for crate::client::Client<S> {
 
     fn record_cells(&self) -> u32 {
         crate::client::Client::params(self).layout().record_cells()
+    }
+
+    fn num_records(&self) -> u32 {
+        crate::client::Client::params(self).layout().num_records()
     }
 
     fn apply_transcript(&mut self, t: &Transcript) -> Result<(), UipirError> {
@@ -152,6 +161,7 @@ mod tests {
         assert_eq!(IndexReader::pin(&client), 0);
         assert_eq!(IndexReader::plaintext_bits(&client), 8);
         assert_eq!(IndexReader::record_cells(&client), 2);
+        assert_eq!(IndexReader::num_records(&client), 4);
 
         let mut rng = ChaCha20Rng::from_seed([5u8; 32]);
         let pending = client.query(2, &mut rng).unwrap();
