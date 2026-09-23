@@ -45,10 +45,14 @@ each step's expected wall-clock before it starts.
   insert/update/delete *counts* from the CANS 2026 deployment, never real balances or
   per-account deltas (addresses and values are synthetic throughout, `data/PROVENANCE.md`).
   `rrpir_keyword::workload::BalanceModel` draws a log-uniform initial balance on insert and a
-  small, log-uniform-magnitude, signed delta on update, calibrated so this bench's own measured
-  entries/bytes per block land at the right order of magnitude next to the deployment's own
-  reported `touched_cells`/`delta_bytes` for the same block. `t6_eth_blocks.csv`'s and
-  `t6_eth.csv`'s `balance_model` column records exactly which parameters produced a given row.
+  small, log-uniform-magnitude, signed delta on update, calibrated so the mean transcript
+  entries per block over the full 959-block window lie within ±5% of the CANS 2026
+  deployment's own mean `touched_cells` per block (`3,559.5`) — the default exponents achieve
+  ~0.995-0.998, comfortably inside that band. The exponents swept to reach it and the achieved
+  ratios are recorded in `BalanceModel`'s own rustdoc ("Calibration" section,
+  `crates/rrpir-keyword/src/workload/generator.rs`); `t6_eth_blocks.csv`'s and `t6_eth.csv`'s
+  `balance_model` column records exactly which parameters produced a given row, so a later
+  re-calibration is checkable against this file's own history.
 
 ## Memory: what a step needs, and how this run was validated
 
@@ -123,6 +127,12 @@ script directly (e.g. `scripts/t4-incremental.sh`) rather than `reproduce-all.sh
 every CSV is append-only, so re-running the full pipeline after a partial success would
 duplicate the rows the steps before the failure already wrote. To start a clean paper-scale run
 over, clear `$RRPIR_RESULTS_DIR` (default `results/`) first.
+
+**`results/` is git-ignored** (`.gitignore`), and a paper-scale run costs on the order of two
+hours — once one finishes, copy `results/` (or point `$RRPIR_RESULTS_DIR` at a location outside
+the checkout in the first place) somewhere safe *before* running `cargo clean`, switching
+branches, tearing down a worktree, or otherwise cleaning the working tree, since none of that
+distinguishes a real run's output from throwaway dev-scale test data and nothing tracks it.
 
 ## Per-ID reproduction
 
