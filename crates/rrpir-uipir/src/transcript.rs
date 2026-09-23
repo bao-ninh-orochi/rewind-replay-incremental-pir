@@ -241,9 +241,22 @@ impl NetChangeTracker {
     /// held `original` immediately before the batch started (only its
     /// first report is kept) and now holds `latest` (every report
     /// overwrites this).
+    ///
+    /// A cell not yet tracked whose `latest` still equals `original` is
+    /// skipped entirely (no entry is created) — the common case of a
+    /// `w`-wide update where most cells are unchanged should cost `O(1)`
+    /// per cell, not a `BTreeMap` insertion. Once a cell *is* tracked,
+    /// every further report is still recorded even when `original ==
+    /// latest` for that particular report, because a later op in the
+    /// same batch may revert it back to the true original value, which
+    /// must still net to zero in [`NetChangeTracker::into_entries`].
     pub(crate) fn touch(&mut self, record: u32, cell: u32, original: u32, latest: u32) {
+        let key = (record, cell);
+        if original == latest && !self.by_cell.contains_key(&key) {
+            return;
+        }
         self.by_cell
-            .entry((record, cell))
+            .entry(key)
             .or_insert((original as i32, original))
             .1 = latest;
     }
@@ -295,6 +308,42 @@ mod tests {
                 cell: 1,
                 delta: 5, // 15 - 10, not 15 - 20 or two separate entries
             }]
+        );
+    }
+
+    /// An update that changes only 1 of `w` cells must track exactly that
+    /// 1 cell: the other `w-1` untouched cells are never inserted into
+    /// the tracker at all (not merely filtered out at the end).
+    #[test]
+    fn touch_skips_untracked_unchanged_cells() {
+        let mut t = NetChangeTracker::new();
+        t.touch(0, 0, 5, 5); // unchanged, not yet tracked -> skipped
+        t.touch(0, 1, 5, 9); // the one cell that actually changes
+        t.touch(0, 2, 5, 5); // unchanged, not yet tracked -> skipped
+        t.touch(0, 3, 5, 5); // unchanged, not yet tracked -> skipped
+        let entries = t.into_entries();
+        assert_eq!(
+            entries,
+            vec![CellDelta {
+                record: 0,
+                cell: 1,
+                delta: 4,
+            }]
+        );
+    }
+
+    /// Once a cell is tracked (because some earlier op in the batch
+    /// actually changed it), a later report that matches *that op's own*
+    /// before-value must still be recorded, even when it happens to net
+    /// the cell back to its true original value.
+    #[test]
+    fn touch_still_records_a_later_revert_of_a_tracked_cell() {
+        let mut t = NetChangeTracker::new();
+        t.touch(0, 0, 10, 20); // first op: 10 -> 20, now tracked
+        t.touch(0, 0, 20, 10); // second op: 20 -> 10 (back to the true original)
+        assert!(
+            t.into_entries().is_empty(),
+            "reverting a tracked cell back to its original value within one batch must net to zero"
         );
     }
 

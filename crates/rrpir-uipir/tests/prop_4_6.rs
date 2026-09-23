@@ -129,3 +129,25 @@ proptest! {
         prop_assert_eq!(out_some.len(), RECORD_CELLS as usize);
     }
 }
+
+/// `DBMutation`'s entry count reflects only cells that actually change:
+/// an update that rewrites `w` cells but changes only 1 of them yields
+/// exactly 1 transcript entry, for the 1 changed cell.
+#[test]
+fn update_changing_one_of_w_cells_yields_one_entry() {
+    let (mut server, _public) = common::deploy::<Frodo>(
+        NUM_RECORDS,
+        RECORD_CELLS,
+        16,
+        PLAINTEXT_BITS,
+        &vec![5u32; (NUM_RECORDS * RECORD_CELLS) as usize],
+        [42u8; 32],
+    );
+    // Same value everywhere except cell 1, which changes 5 -> 2.
+    let value = vec![5u32, 2, 5];
+    let trans = server.apply_batch(&[Update { index: 3, value }]).unwrap();
+    assert_eq!(trans.len(), 1);
+    assert_eq!(trans.entries()[0].record, 3);
+    assert_eq!(trans.entries()[0].cell, 1);
+    assert_eq!(trans.entries()[0].delta, -3);
+}
