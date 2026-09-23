@@ -14,12 +14,14 @@
 //! **Phase A (per-op / per-entry).** For each update kind, `full-record`
 //! (`--tau` distinct records, every cell bumped) and `k-cells` (`--tau`
 //! distinct records, `--k-cells` cells bumped each) built by
-//! `rrpir_bench::staleness_build`: one `DBMutation` (`Server::apply_batch`)
-//! is timed once (a deliberate single-sample exception to warm-up-then-reps,
-//! matching `t1_lwe_ops`'s own `setup_s` precedent -- repeating `apply_batch`
-//! meaningfully would need a fresh server each time, which the `--reps`
-//! default is not sized for), then `StalenessUpdate`, `encode`, and `decode`
-//! on that one transcript are each timed with the usual warm-up+reps.
+//! `rrpir_bench::staleness_build`: `DBMutation` (`Server::apply_batch`) is
+//! measured with the usual warm-up-then-reps discipline, one pre-built
+//! batch applied to the (progressively mutated) server per repetition --
+//! unlike `t1_lwe_ops`'s `setup_s`, `apply_batch` is cheap enough to repeat
+//! meaningfully, so it gets no single-sample exception. `StalenessUpdate`,
+//! `encode`, and `decode` are each timed the same way, on one representative
+//! applied transcript (every batch is the same kind/size by construction,
+//! so any one of them stands in for the rest).
 //!
 //! **Phase B (vs. staleness `c`).** The fixed grid `{10^2, 10^3, 10^4, 10^5,
 //! 10^6}` (clamped to `N̂*w`, deduplicated after clamping), for both change
@@ -33,6 +35,16 @@
 //! on that same batch (+ per-cell-per-pair).
 //!
 //! # Timing discipline specifics
+//!
+//! Phase A's `apply_batch` measurement pre-builds `warm-up+reps` batches
+//! against a scratch `Database` that mirrors the real server's own
+//! trajectory one batch at a time (so every pre-built batch is a real,
+//! correctly-sized change relative to whatever state the server will
+//! actually be in when it later receives it), then applies one per
+//! repetition to the real server, whose state drifts across reps -- the
+//! per-op cost is stationary for random updates of a fixed kind, so this
+//! is a fair repeated measurement, not `reps` copies of the same call
+//! (unlike, say, `t1_lwe_ops`'s `answer_ns`, which reuses one fixed query).
 //!
 //! `rewind_full_ns`/`rewind_restricted_ns` each run on a fresh, pre-built
 //! copy of the current answer per repetition (both mutate in place).
@@ -134,7 +146,9 @@ const HEADER: &[&str] = &[
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
     "git_commit", "machine", "reps", "warmup", "tau", "k_cells",
     // Phase A (empty for a Phase B row):
-    "update_kind", "entries_per_op", "apply_batch_ns_per_op",
+    "update_kind", "entries_per_op",
+    "apply_batch_median_ns", "apply_batch_mean_ns", "apply_batch_min_ns",
+    "apply_batch_max_ns", "apply_batch_stddev_ns",
     "codec_bytes_per_entry", "fixed_width_bits_per_entry",
     "encode_median_ns", "encode_mean_ns", "encode_min_ns", "encode_max_ns", "encode_stddev_ns",
     "decode_median_ns", "decode_mean_ns", "decode_min_ns", "decode_max_ns", "decode_stddev_ns",
@@ -256,46 +270,83 @@ fn run<S: LweScheme>(
         let (mut server, public) = Server::new(cloned, 0);
         let num_ops = tau.min(layout.num_records());
 
-        let batch = match kind {
-            UpdateKind::FullRecord => full_record_batch(
-                server.db(),
-                layout,
-                config.plaintext_bits(),
-                num_ops,
-                Spread::Uniform,
-                &mut rng,
-            ),
-            UpdateKind::KCells => k_cells_batch(
-                server.db(),
-                layout,
-                config.plaintext_bits(),
-                num_ops,
-                k_cells,
-                Spread::Uniform,
-                &mut rng,
-            ),
-        };
+        // DBMutation: measured over warm-up + reps, like every other column
+        // (apply_batch is cheap, unlike t1_lwe_ops's setup_s, whose
+        // single-sample exception does not apply here). `total` fresh
+        // batches of the same kind/size are built up front, outside the
+        // timer, against a scratch Database that mirrors the server's own
+        // trajectory one batch at a time -- so every pre-built batch is a
+        // real, correctly-sized change relative to whatever state the
+        // server will actually be in when it later receives it, even
+        // though none of them touch the real server yet.
+        let mut scratch = server.db().clone();
+        let mut batches = Vec::with_capacity(total);
+        for _ in 0..total {
+            let batch = match kind {
+                UpdateKind::FullRecord => full_record_batch(
+                    &scratch,
+                    layout,
+                    config.plaintext_bits(),
+                    num_ops,
+                    Spread::Uniform,
+                    &mut rng,
+                ),
+                UpdateKind::KCells => k_cells_batch(
+                    &scratch,
+                    layout,
+                    config.plaintext_bits(),
+                    num_ops,
+                    k_cells,
+                    Spread::Uniform,
+                    &mut rng,
+                ),
+            };
+            for u in &batch {
+                scratch.record_mut(u.index).copy_from_slice(&u.value);
+            }
+            batches.push(batch);
+        }
 
-        // DBMutation: timed once (module docs -- a deliberate single-sample
-        // exception, like t1_lwe_ops's setup_s).
-        let t0 = Instant::now();
-        let trans = server.apply_batch(black_box(&batch))?;
-        let apply_batch_ns = t0.elapsed().as_nanos() as f64;
-        let trans = black_box(trans);
-        let entries = trans.len();
+        // Timed: apply one pre-built batch per repetition to the real
+        // server -- its state drifts across reps (matching `scratch`'s
+        // already-computed trajectory), which is fine because the per-op
+        // cost is stationary for random updates of a fixed kind, not
+        // `reps` copies of literally the same call. A running client folds
+        // every applied transcript (warm-up included), so the self-check
+        // below covers the whole sequence, not just the timed reps.
+        let mut check_client = Client::<S>::new(&public, 0);
+        let mut apply_batch_samples = Vec::with_capacity(reps as usize);
+        let mut entries_total = 0u64;
+        let mut last_trans: Option<rrpir_uipir::Transcript> = None;
+        for (i, batch) in batches.into_iter().enumerate() {
+            let t0 = Instant::now();
+            let trans = server.apply_batch(black_box(&batch))?;
+            let dt = t0.elapsed();
+            let trans = black_box(trans);
+            check_client.apply_transcript(&trans)?;
+            if i >= warmup as usize {
+                apply_batch_samples.push(dt.as_nanos() as f64);
+                entries_total += trans.len() as u64;
+            }
+            last_trans = Some(trans);
+        }
+        let trans = last_trans.expect("total = warmup + reps >= 1");
 
-        // Self-check: a fresh client folding this transcript reaches the
-        // same version as the server.
-        let mut client = Client::<S>::new(&public, 0);
-        client.apply_transcript(&trans)?;
         assert_eq!(
-            client.version(),
+            check_client.version(),
             server.version(),
             "{}/{}: {}: client/server version mismatch after DBMutation",
             cfg.name,
             S::NAME,
             kind.name()
         );
+
+        let apply_batch_stats = Stats::from_samples(&apply_batch_samples);
+        let entries_per_op = (entries_total as f64 / reps as f64) / num_ops as f64;
+        // codec/fixed-width/encode/decode/staleness_apply below all read
+        // the *last* applied transcript -- every batch is the same
+        // kind/size by construction, so any one of them is representative.
+        let entries = trans.len();
 
         let codec_bytes = encode(&trans).len();
         let fixed_width_bits = entry_bits(
@@ -320,8 +371,11 @@ fn run<S: LweScheme>(
 
         let mut row = common_prefix::<S>(cfg, config, layout, common, &meta, tau, k_cells);
         row.push(kind.name().to_string());
-        row.push((entries as f64 / num_ops as f64).to_string());
-        row.push((apply_batch_ns / num_ops as f64).to_string());
+        row.push(entries_per_op.to_string());
+        row.extend(
+            stats_fields(&apply_batch_stats)
+                .map(|s| (s.parse::<f64>().unwrap() / num_ops as f64).to_string()),
+        );
         row.push((codec_bytes as f64 / entries.max(1) as f64).to_string());
         row.push(fixed_width_bits.to_string());
         row.extend(
@@ -352,11 +406,11 @@ fn run<S: LweScheme>(
         sink.row(&row)?;
 
         println!(
-            "t1_staleness_ops {}/{} phase A {}: {entries} entries/{num_ops} ops, apply_batch={:.0}ns/op, codec={:.1}B/entry",
+            "t1_staleness_ops {}/{} phase A {}: {entries} entries/{num_ops} ops, apply_batch_median={:.0}ns/op, codec={:.1}B/entry",
             cfg.name,
             S::NAME,
             kind.name(),
-            apply_batch_ns / num_ops as f64,
+            apply_batch_stats.median_ns / num_ops as f64,
             codec_bytes as f64 / entries.max(1) as f64,
         );
     }
@@ -527,7 +581,7 @@ fn run<S: LweScheme>(
             let mut row = common_prefix::<S>(cfg, config, layout, common, &meta, tau, k_cells);
             row.push(String::new()); // update_kind
             row.push(String::new()); // entries_per_op
-            row.push(String::new()); // apply_batch_ns_per_op
+            row.extend(na5()); // apply_batch
             row.push(String::new()); // codec_bytes_per_entry
             row.push(String::new()); // fixed_width_bits_per_entry
             row.extend(na5()); // encode
