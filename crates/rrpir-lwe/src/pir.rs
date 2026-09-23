@@ -604,8 +604,8 @@ pub fn compute_hint<S: LweScheme>(
 /// reference's `r,k,j` loop nest restricted to its band, so every output
 /// cell accumulates the same terms in the same order as the reference.
 ///
-/// Falls back to [`compute_hint`] on a single core or below
-/// [`parallel::PAR_MIN_HINT_MACS`].
+/// Falls back to [`compute_hint`] on a single core or below the
+/// crate-internal `parallel::PAR_MIN_HINT_MACS` threshold.
 pub fn compute_hint_parallel<S: LweScheme>(
     params: &PublicParams<S>,
     a: &PublicMatrix,

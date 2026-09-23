@@ -63,24 +63,19 @@ fn assert_naive_hint_matches(
 }
 
 /// `setup_parallel` (same config/db/seed) matches `setup` bit for bit, at
-/// a shape shaped above both parallel thresholds so the fan-out actually
-/// runs (not a vacuous pass via the small-shape fallback).
+/// a shape comfortably above both of the crate-internal `parallel` module's
+/// fan-out thresholds (`PAR_MIN_WORDS = 2^18`, `PAR_MIN_HINT_MACS = 2^20`,
+/// not part of this crate's public API) so the fan-out actually runs, not
+/// a vacuous pass via the small-shape fallback: this shape's
+/// `words = rows·lwe_dim ≈ 3.1×10^6` (12× over) and
+/// `macs = words·cols ≈ 1.6×10^8` (149× over), margins wide enough to
+/// survive either threshold moving by an order of magnitude.
 #[test]
 fn setup_parallel_bit_identical_to_setup() {
-    let num_records = 200u32;
-    let w = 20u32;
+    let num_records = 2000u32;
+    let w = 50u32;
     let layout = Layout::new(num_records, w, 1).unwrap();
     let lwe_dim = 1566u32;
-    let words = u64::from(layout.rows()) * u64::from(lwe_dim);
-    let macs = words * u64::from(layout.cols());
-    assert!(
-        words >= rrpir_lwe::parallel::PAR_MIN_WORDS as u64,
-        "test shape must exceed the matrix-expansion parallel threshold"
-    );
-    assert!(
-        macs >= rrpir_lwe::parallel::PAR_MIN_HINT_MACS,
-        "test shape must exceed the hint-precompute parallel threshold"
-    );
 
     let config = LweConfig::new(lwe_dim, 8).unwrap();
     let records: Vec<u32> = (0..num_records * w).map(|x| (x * 5 + 1) % 200).collect();

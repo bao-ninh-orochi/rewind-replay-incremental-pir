@@ -4,7 +4,6 @@
 pub mod error;
 pub mod layout;
 pub mod noise;
-pub mod parallel;
 pub mod patch;
 pub mod pir;
 pub mod prepared;
@@ -13,6 +12,7 @@ pub mod size;
 
 pub(crate) mod arith;
 pub(crate) mod matvec;
+pub(crate) mod parallel;
 pub(crate) mod sampler;
 
 pub use error::LweError;

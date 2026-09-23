@@ -43,7 +43,8 @@ use crate::sampler;
 /// `Copy + Default + Send + Sync + Debug + 'static` so `Frodo`/`Simple`
 /// cost nothing to pass around and can be used as a type parameter
 /// anywhere a bound needs `S: LweScheme` alone (e.g. inside a `Vec<S>` in
-/// a future caller, or across a thread boundary in [`crate::parallel`]).
+/// a future caller, or across a thread boundary in the crate-internal
+/// `parallel` module's scoped fan-out).
 pub trait LweScheme: Copy + Default + Send + Sync + core::fmt::Debug + 'static {
     /// Short, lowercase name (`"frodo"` or `"simple"`) — for CSV columns
     /// and error/debug messages in this crate's consumers.
