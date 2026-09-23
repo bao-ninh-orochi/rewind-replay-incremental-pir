@@ -1,0 +1,7 @@
+[toolchain]
+# Pinned to 1.98.1 — latest stable at creation (2026-09-03 release). Bump
+# deliberately, in its own PR: the paper's benchmark numbers are measured on
+# the pinned channel.
+channel    = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile    = "minimal"
