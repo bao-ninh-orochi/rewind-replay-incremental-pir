@@ -107,6 +107,53 @@ Hostname: $(hostname -s 2>/dev/null || hostname)
 EOF
 }
 
+# ── Swap usage / peak RSS (best-effort; used by reproduce-all.sh to catch a
+# paper-scale step that pages, which invalidates its own timed columns) ──────
+swap_usage() {
+    case "$(uname -s)" in
+        Darwin) sysctl -n vm.swapusage 2>/dev/null || echo "unknown" ;;
+        Linux)  free -m 2>/dev/null | awk '/^Swap:/{print "used=" $3 "MiB total=" $2 "MiB"}' ;;
+        *)      echo "unknown" ;;
+    esac
+}
+
+# Set by run_timed_capturing_rss (a global, not a `local` return value: the
+# wrapped command's own stdout must stream through untouched, so this
+# function cannot use a `$(...)` command-substitution return without
+# swallowing that output into the caller's variable instead of the
+# terminal/log).
+PEAK_RSS_MIB="unknown"
+
+# run_timed_capturing_rss <log-file> <cmd...> -- runs cmd under the
+# platform's `time -l`/`-v`, leaving cmd's own stdout/stderr streaming
+# through live except for `time`'s own trailing resource report, which
+# cannot be separated from cmd's stderr and is instead appended to
+# <log-file> (never the terminal). Sets $PEAK_RSS_MIB to the measured peak
+# resident set size in MiB, or "unknown" if it could not be determined;
+# returns cmd's own exit code.
+run_timed_capturing_rss() {
+    local log_file=$1
+    shift
+    local time_err rc
+    time_err="$(mktemp "${TMPDIR:-/tmp}/rrpir-time.XXXXXX")"
+    set +e
+    case "$(uname -s)" in
+        Darwin) /usr/bin/time -l "$@" 2>"$time_err" ;;
+        Linux)  /usr/bin/time -v "$@" 2>"$time_err" ;;
+        *)      "$@" 2>"$time_err" ;;
+    esac
+    rc=$?
+    set -e
+    cat "$time_err" >> "$log_file"
+    PEAK_RSS_MIB="$(awk '
+        /maximum resident set size/ { printf "%d", $1/1048576; found=1 }
+        /Maximum resident set size/ { split($0, a, ":"); gsub(/[^0-9]/, "", a[2]); printf "%d", a[2]/1024; found=1 }
+        END { if (!found) print "unknown" }
+    ' "$time_err")"
+    rm -f "$time_err"
+    return $rc
+}
+
 # ── Running a bench / bin with provenance env vars set ───────────────────────
 # run_bench <bench-name> [args...] -- `cargo bench -p rrpir-bench --bench
 # <bench-name> -- [args...]`, with RRPIR_GIT_COMMIT / RRPIR_MACHINE /
