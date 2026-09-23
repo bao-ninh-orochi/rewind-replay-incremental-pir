@@ -1,23 +1,24 @@
 # CLAUDE.md — rrpir-bench
 
 Purpose: every benchmark binary the paper's numbers depend on (Sec. 8, Sec.
-9), the shared paper-constants module, and (not yet implemented) the
-CSV-to-report generator. Depends on all five protocol crates plus
-`segmented-cuckoo`.
+9), the shared paper-constants module, and the CSV-to-report generator.
+Depends on all five protocol crates plus `segmented-cuckoo`.
 
 Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 `simple-18`, `simple-20`, `frodo-16-32B`, `simple-20-32B`, `dev-frodo`,
 `dev-simple`), `cli` (`CommonArgs` + the not-yet-implemented-bench stub
 body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
-`measure` (`measure`/`Stats`), `staleness_build` (exact-count batch
+`eth_trace` (`parse_trace_comparisons`, the CANS-deployment comparison
+columns of the T6 mainnet trace), `measure` (`measure`/`Stats`),
+`report` (`build_report`, `Table`/`Row`/`CsvSource` — the CSV-to-report
+generator), `staleness_build` (exact-count batch
 construction and incremental support growth — `Spread`, `k_cells_batch`,
 `full_record_batch`, `GrowingStaleness`, `log_grid`; used by
 `t1_staleness_ops`/`f1_epoch`/`f2_staleness_curve`), `t5_sim` (the pure
 combinatorial pin-policy simulator and offline-optimum DP — `Trace`, the
 five named trace generators, `simulate_policy`, `opt_dp`; used by
 `t5_pin_policy`), `workload` (seeded records/change sets), `constants`
-(`N0`). One binary group per paper-number ID (`docs/paper-numbers.md`);
-`report` (CSV to Markdown/LaTeX under `results/report/`) is future work.
+(`N0`). One binary group per paper-number ID (`docs/paper-numbers.md`).
 
 Invariants to keep:
 
@@ -100,3 +101,26 @@ Invariants to keep:
   it itself in a shadow structure (`t4_incremental`); a bench measuring
   `IncServer::setup` at paper scale pays that serial cost with no
   workaround, documented in the module's "Expected wall-clock".
+- `report`'s per-ID column lists (`report.rs`'s `*_COLUMNS` constants) are
+  the *only* link between a bench's CSV schema and what the report shows —
+  a plain `(lookup name, display label)` string pair, never a compile-time
+  reference to the writing bench's `HEADER` constant (the two crates'
+  boundary here is a CSV file, not a Rust type). Renaming or removing a
+  column in a bench's `HEADER` does not fail the build; it silently turns
+  into a column of `-` in every report row. When you rename a CSV column,
+  grep `report.rs` for its old name and update the matching constant in
+  the same commit; when you add a load-bearing column, consider whether a
+  report table should show it too (`docs/paper-numbers.md`'s "Output
+  columns" section is the checklist).
+- `report::build_report` never fails and never panics: a missing CSV is
+  "not run", a malformed one (wrong header, short row) is an inline error
+  for *that* section only. Keep it that way when touching `report.rs` —
+  one bad CSV must never blank the other eight sections of a report a
+  multi-hour paper-scale run just produced.
+- T2 (Rewind vs. patch) has no CSV of its own; `report::derive_t2` builds
+  it from `t1_staleness_ops.csv`'s Phase A (`update_kind`) and Phase B
+  (`spread`) rows. Its `Q*` column reads the plan's `maintain` term as
+  Phase A's `staleness_apply_median_ns`, joined by `spread=records ↔
+  update_kind=full-record` / `spread=uniform ↔ update_kind=k-cells` — an
+  interpretation of an underspecified formula, not a value read verbatim
+  from a column (see `report.rs`'s module docs before changing it).

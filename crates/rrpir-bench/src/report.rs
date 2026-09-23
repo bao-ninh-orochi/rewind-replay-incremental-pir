@@ -33,19 +33,18 @@
 //! columns it wants and tolerates an absent one (`-` in the table) rather
 //! than panicking on an index out of range.
 //!
-//! # T2's interpretation of the plan's `Q*` formula
+//! # T2's `Q*` column
 //!
-//! The plan (`plan/S6-bench.md`) derives T2's break-even point as
-//! `Q* = (patch − maintain) / rewind`, but no CSV column is named
-//! `maintain`. This module reads it as the per-changed-cell cost paid
-//! regardless of pin policy — `t1_staleness_ops.csv`'s Phase A
-//! `staleness_apply_median_ns` (one `StalenessUpdate` entry), matching
-//! `benches/f1_epoch.rs`'s own docs ("maintenance is paid regardless of
-//! the policy") — joined to Phase B's `spread` via the natural pairing
-//! `records ↔ full-record`, `uniform ↔ k-cells`. This is this report's own
-//! reading of an underspecified plan formula, not a value read verbatim
-//! from a column; the rendered table's caption says so, and so does
-//! `docs/paper-numbers.md`'s T2 row.
+//! T2's break-even point is `Q* = (patch − maintain) / rewind`, where no
+//! CSV column is named `maintain`. This module reads it as the
+//! per-changed-cell cost paid regardless of pin policy —
+//! `t1_staleness_ops.csv`'s Phase A `staleness_apply_median_ns` (one
+//! `StalenessUpdate` entry), matching `benches/f1_epoch.rs`'s own docs
+//! ("maintenance is paid regardless of the policy") — joined to Phase B's
+//! `spread` via the natural pairing `records ↔ full-record`, `uniform ↔
+//! k-cells`. This is this report's own reading of an underspecified
+//! formula, not a value read verbatim from a column; the rendered table's
+//! caption says so, and so does `docs/paper-numbers.md`'s T2 row.
 //!
 //! # Related files
 //!
