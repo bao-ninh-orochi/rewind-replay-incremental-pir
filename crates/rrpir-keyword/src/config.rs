@@ -90,7 +90,7 @@ impl KeywordConfig {
 /// fingerprint matches one of the `d·z` slots scanned is `2^` this value.
 /// `pub` (not just used by [`KeywordConfig::validate`]) so a bench/report
 /// consumer can print the achieved bound at a specific deployment's
-/// geometry (e.g. the T6 `eth_getBalance` numbers).
+/// geometry (e.g. the `eth_getBalance` numbers, §9).
 pub fn filter_term_absent(arity: u32, bucket_size: u32, fingerprint_bits: u32) -> f64 {
     (f64::from(arity) * f64::from(bucket_size)).log2() - f64::from(fingerprint_bits)
 }
@@ -126,8 +126,7 @@ mod tests {
         assert!(config.validate(4).is_ok());
     }
 
-    /// `config_refuses_filter_term_above_budget` (plan normative name): a
-    /// tiny fingerprint cannot meet any reasonable budget, at either
+    /// A tiny fingerprint cannot meet any reasonable budget, at either
     /// tested arity.
     #[test]
     fn config_refuses_filter_term_above_budget() {
@@ -172,8 +171,8 @@ mod tests {
         }
     }
 
-    /// `t6_geometry_achieves_kappa_40` (plan normative name): the T6
-    /// geometry (`f=64`, a 112-bit value, `(d,z)=(2,4)`) selects `pb=8`
+    /// The `eth_getBalance` geometry (§9): `f=64`, a 112-bit value,
+    /// `(d,z)=(2,4)` selects `pb=8`
     /// (hence 22 cells/slot, matching the CANS deployment's own slot
     /// width), and the achieved *combined* kappa — index term and filter
     /// term summed by a union bound — is at least 40. `rows` is taken at

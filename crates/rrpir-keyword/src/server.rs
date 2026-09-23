@@ -73,8 +73,9 @@ use rrpir_uipir::{Server, SetupPublic, Update};
 use segmented_cuckoo::{CuckooError, CuckooKVStore, CuckooParams};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Choose `plaintext_bits` and the per-segment [`Layout`] (master plan S5's
-/// formula): `cps = ceil((f+v)/pb)` cells per slot, `w = z*cps` cells per
+/// Choose `plaintext_bits` and the per-segment [`Layout`] (see
+/// `docs/keyword.md`'s kappa-split section for the derivation): `cps =
+/// ceil((f+v)/pb)` cells per slot, `w = z*cps` cells per
 /// bucket record, at noise budget `kappa+1` union-bounded over all `d`
 /// segments' `w` cells combined (`cells_decoded = d*w` — a keyword query
 /// decodes one record per segment, `d` in total, and this crate's filter

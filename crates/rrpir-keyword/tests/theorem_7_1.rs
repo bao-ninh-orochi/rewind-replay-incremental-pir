@@ -105,8 +105,9 @@ fn theorem_7_1_as_of_matches_reference_every_version_arity_4() {
 }
 
 /// One deployed-n run (SimplePIR's own n=1275): small database, real LWE
-/// dimension, per master plan §7 ("Fast tier uses small N at deployed n
-/// where affordable").
+/// dimension -- correctness should be established at a deployed dimension,
+/// not only at a toy one, even though the *database* stays small enough
+/// for a fast test.
 #[test]
 fn theorem_7_1_as_of_matches_reference_every_version_deployed_n() {
     run_and_check::<Segmented2aryScheme, Simple>(8, 4, 1275, 12, 3, [4u8; 32]);
