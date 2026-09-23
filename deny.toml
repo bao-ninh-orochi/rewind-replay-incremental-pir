@@ -1,0 +1,69 @@
+# cargo-deny — license and source policy for the rewind-replay-incremental-pir
+# workspace.
+#
+# The workspace is distributed under Apache-2.0 alone (see LICENSE / NOTICE).
+# That is only sound while every crate in the resolved dependency graph
+# carries a license permitting redistribution inside an Apache-2.0 work. The
+# point of this file is that the property is *checked*, not merely true
+# today: the `deny` CI job runs `cargo deny check` on every PR.
+#
+# Note the asymmetry — a dependency does not have to be Apache-2.0 or MIT. It
+# has to be *compatible*: permissive, imposing no reciprocal obligation on the
+# work it is linked into. Copyleft (GPL, AGPL, LGPL, MPL, SSPL) is what breaks
+# the property, and is absent from the allow-list below by design rather than
+# by omission. Adding such a crate fails CI; the fix is a different crate, not
+# a wider allow-list.
+
+[licenses]
+# Permissive licenses only. Every entry has been checked to impose no term
+# Apache-2.0 redistribution cannot carry.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",     # xxhash-rust — pulled in transitively via the segmented-cuckoo
+                   # git dependency; Boost license, no obligation on binary redistribution
+    "Unicode-3.0", # unicode-ident — joined by AND, so mandatory, not electable
+    "Unlicense",
+    "CC0-1.0",
+]
+
+# Several entries above cover licenses no current dependency resolves to; kept
+# so a routine dependency bump onto an equally permissive license does not
+# fail CI for no reason. Don't warn about the slack.
+unused-allowed-license = "allow"
+
+[[licenses.exceptions]]
+# getrandom's wasip2/uefi backends pull r-efi, which declares
+# `MIT OR Apache-2.0 OR LGPL-2.1-or-later`. The disjunction is ours to
+# resolve and we elect Apache-2.0; the LGPL branch is never taken. It reaches
+# the graph only through non-Linux, non-host target cfgs Cargo.lock still
+# tracks, and never through the ubuntu-latest CI build. Recorded here so the
+# election is a decision on the record rather than a silent allow-list
+# artifact.
+name = "r-efi"
+allow = ["Apache-2.0"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git       = "deny"
+# The one git dependency this workspace takes: segmented-cuckoo, pinned to a
+# specific commit of orochi-network/IKPIR (master plan D7).
+allow-git = ["https://github.com/orochi-network/IKPIR"]
+
+[advisories]
+# Defaults: deny yanked crates and known-vulnerable versions (RUSTSEC
+# advisory DB); nothing overridden here yet — there is nothing to allow-list
+# at bootstrap, since the dependency set is exactly what §0 of the master
+# plan lists.
+
+[bans]
+# Two dependency majors (rand 0.9 vs 0.10, rand_chacha 0.9 vs 0.10) coexist
+# because segmented-cuckoo (IKPIR, pinned rev) still depends on the 0.9 line
+# while this workspace uses the 0.10 line directly. Both are within the
+# permissive allow-list above; warn rather than deny so a routine bump on
+# either side doesn't fail CI before it's this workspace's turn to bump.
+multiple-versions = "warn"
