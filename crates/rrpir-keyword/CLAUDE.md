@@ -65,13 +65,25 @@ lib.rs       crate docs (= README.md via include_str!) + re-exports
   `.expect()`s). Only `TableFull` is a real runtime branch (rebuild).
 - **`TableFull` rebuilds from the post-block live map, not the pre-block
   one.** Pass 2's partial store mutations before the failing op are
-  irrelevant — the whole store is discarded and rebuilt fresh at twice the
-  buckets from the live map *as it would be after this entire block*
-  (computed via a clone + replay, only on this rare path — the common,
-  successful path commits the live map in place with no clone). A second
-  `TableFull` during the rebuild's own repopulation is
-  `KeywordError::RebuildStillFull`, not a retry loop (the plan prescribes
-  doubling once).
+  irrelevant — the whole store is discarded and rebuilt fresh from the live
+  map *as it would be after this entire block* (computed via a clone +
+  replay, only on this rare path — the common, successful path commits the
+  live map in place with no clone).
+- **A rebuild is staged entirely in locals (`KeywordServer::attempt_rebuild`)
+  and committed to `self` only on success**, retrying at the next doubling
+  (up to `MAX_REBUILD_ATTEMPTS`, currently 4) on `TableFull` alone — every
+  other failure (filter-term/noise budget/shape) poisons immediately,
+  since no further doubling can fix it (see `config.rs`'s domination
+  argument and `derive_pb`'s monotonicity). **Never mutate `self.config`/
+  `self.store`/etc. before a rebuild attempt is known to fully succeed** —
+  by the time a rebuild runs, pass 2 has already partially mutated the old
+  store, so there is no clean pre-block state to fall back to if the
+  rebuild itself fails; the only safe move on an unrecoverable failure is
+  `self.poisoned = true`, never a partial/guessed recovery. Exhausting
+  every attempt, or any non-`TableFull` error, poisons and returns; every
+  later `apply_block`/`answer` call then returns
+  `KeywordError::ServerPoisoned` (`check_poisoned` is the first line of
+  both). Regression test: `tests/poisoned.rs`.
 - **One whole-record `Update` per touched bucket per segment, not
   per-cell deltas.** After pass 2 succeeds, `drain_mutations()` is grouped
   by `(bucket/segment_size, bucket%segment_size)` into touched local
@@ -90,13 +102,31 @@ lib.rs       crate docs (= README.md via include_str!) + re-exports
   `segments_share_version_and_pin`).
 - **`KeywordClient::apply`'s `Block` case pre-checks every segment's
   expected next version before applying any of them**, using only
-  `Transcript::version()`/`TimeTravelClient::inner().version()` (read-only).
-  This is the one failure mode reachable from a malformed or out-of-order
-  `KeywordItem` — `TtError::Desynchronized` cannot otherwise arise, since
-  this client never advances one segment's inner client without going
-  through `TimeTravelClient::apply_transcript` for every segment (it never
-  exposes a raw per-segment `inner_mut()` to its own caller). The second
-  pass (the actual `apply_transcript` calls) therefore `.expect()`s.
+  `Transcript::version()`/`TimeTravelClient::inner().version()` (read-only)
+  — a cheap, atomic rejection for the common out-of-order/duplicate case.
+  `TtError::Desynchronized` (the archive-index/inner-version invariant)
+  cannot arise from this client's own usage, since it never advances one
+  segment's inner client without going through
+  `TimeTravelClient::apply_transcript` for every segment. **That pre-check
+  does not prove `apply_transcript` will succeed, though** — a
+  version-correct transcript can still fail deeper down (e.g. a
+  staleness/running-sum overflow inside `Client::apply_transcript`), so the
+  loop that actually applies transcripts propagates that error (`?`, never
+  `.expect()`). If it fails after an earlier segment in the same call
+  already advanced, `self.desynchronized = true` and every later call
+  (`query`/`finish_*`/`history`/a further `Block`) returns
+  `KeywordError::ClientDesynchronized` via `check_desynchronized`
+  (`check_answer_arity` calls it first, so the finishing methods inherit
+  it); only a `Rebuild` is still accepted, since it replaces the client
+  outright and clears the flag. Regression test: `tests/desync.rs`.
+- **`KeywordClient::history` calls each segment's own `history` exactly
+  once** and reuses its step-function result (binary search, via
+  `partition_point`) for every version in the union, rather than calling
+  `finish_as_of` once per version — the latter would repeat each segment's
+  expensive `Rewind`+`Recover` once per version instead of once per
+  segment, which the paper's Theorem 6.1 remark ("one query yields the
+  whole retained history") explicitly rules out. Regression test:
+  `tests/history.rs::history_matches_reference_at_scale`.
 - **The filter term's budget check uses only the absent-key formula**
   (`log2(d·z) - f`), proven in `config.rs`'s module docs to dominate the
   present-key formula (`log2(|X_t|/N) - f`) at every load up to the

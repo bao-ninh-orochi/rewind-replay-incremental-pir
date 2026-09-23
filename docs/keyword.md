@@ -36,7 +36,13 @@ groups `drain_mutations()`'s touched buckets by
 *every* segment calls `apply_batch` every block, even with an empty
 `Vec<Update>`, so the `d` version counters can never drift apart.
 [`KeywordClient::apply`](../crates/rrpir-keyword/src/client.rs) pre-checks
-every segment's expected next version before applying any of them.
+every segment's expected next version before applying any of them, but a
+version-correct transcript can still be rejected deeper down (e.g. a
+staleness/running-sum overflow); if that happens after another segment in
+the same call already advanced, the client marks itself desynchronized
+(`KeywordError::ClientDesynchronized` on every later call except a
+`Rebuild`, which always recovers it) rather than risk answering from
+segments that no longer share one version.
 
 **Tested by**: `tests/shared_state.rs::empty_block_advances_every_segment`
 (a block with no ops still produces one empty transcript per segment and
@@ -44,7 +50,10 @@ advances the version by one); `tests/shared_state.rs::segments_share_version_and
 (a mix of single-segment and empty blocks; every transcript in one `Block`
 carries the same version, and `KeywordClient::apply` — which would report
 `Desynchronized`/`VersionMismatch` the moment two segments disagreed —
-never errors across the run).
+never errors across the run); `tests/desync.rs` (a transcript that passes
+the version pre-check but fails a deeper shape check, fed to one of two
+segments after the other already advanced, desynchronizes the client and
+every later call reports it, until a `Rebuild` recovers it).
 
 ## The as-of keyword query
 
@@ -88,7 +97,19 @@ will later ask for — mirrors `rrpir-timetravel`'s own test of the same
 name, one layer up); `tests/history.rs::history_matches_reference` (one
 query's `history()` — the union of every segment's own change versions,
 paired with the value at each — matches a step-by-step reference, and is
-constant between change versions); `tests/validity.rs::invalid_block_is_rejected_atomically`.
+constant between change versions), and `::history_matches_reference_at_scale`
+(the same property over many more change points, some spanning
+multi-version gaps); `tests/validity.rs::invalid_block_is_rejected_atomically`.
+
+`history` costs one `Rewind`+`Recover` per segment (`d` total, each
+segment's own `TimeTravelClient::history` call) plus cheap, LWE-free
+lookups for every version in the union — never one `Recover` per version.
+Each segment's own `history` already returns a step function (its bucket's
+value at every version it changed, constant in between); this crate's
+`history` binary-searches that step function (`partition_point`) for each
+version in the `d`-way union instead of re-querying a segment per version,
+matching Theorem 6.1's remark that one query yields a record's whole
+retained history.
 
 ## Theorem 7.1's two failure terms and the κ split
 
@@ -130,23 +151,32 @@ name buckets, so they cannot carry one across a rebuild: time travel
 reaches only the versions since the last rebuild.
 
 **Enforced by**: [`KeywordServer::apply_block`](../crates/rrpir-keyword/src/server.rs)
-catches `CuckooError::TableFull` from the store, computes the **post-block**
-live key-value map (the block's ops replayed onto a clone of the
-pre-block map — this already includes the insert that overflowed the old,
-too-small store, since the *map* has no capacity limit, only the *filter*
-does), re-derives `plaintext_bits`/`Layout` at the doubled `num_buckets`,
-builds a fresh store, inserts every live key into it, `Setup`s every
-segment fresh (new seeds) at version `k+1`, and bumps the epoch — emitting
-`KeywordItem::Rebuild` instead of a block transcript.
-[`KeywordClient::apply`](../crates/rrpir-keyword/src/client.rs)'s `Rebuild`
-case replaces the whole client, `TimeTravelClient::new` pinned at `k+1`
-per segment, so `reach()` starts there.
+catches `CuckooError::TableFull` from the store and computes the
+**post-block** live key-value map (the block's ops replayed onto a clone
+of the pre-block map — this already includes the insert that overflowed
+the old, too-small store, since the *map* has no capacity limit, only the
+*filter* does). `KeywordServer::rebuild` then tries doubling `num_buckets`
+in a bounded loop (`MAX_REBUILD_ATTEMPTS`, currently 4): each attempt
+re-derives `plaintext_bits`/`Layout`, builds a fresh store, and inserts
+every live key into it, entirely in local variables — `self` is touched
+only once, on success, with the new store, segments (`Setup` fresh at
+version `k+1`, new seeds), live map, and bumped epoch. `TableFull` during
+an attempt retries at the next doubling; any other failure — or exhausting
+every attempt — cannot be fixed by more doubling (the filter term does not
+depend on `num_buckets`, and the noise budget only ever gets *harder* as
+`N` grows), so the server is left poisoned instead
+(`KeywordError::ServerPoisoned` on every later `apply_block`/`answer`):
+pass 2 already partially mutated the pre-rebuild store, so there is no
+clean state left to serve from otherwise.
 
 **Tested by**: `tests/rebuild.rs::rebuild_resets_reach` (a degenerate
 2-bucket, 1-slot table where a 3rd distinct key deterministically cannot
 be placed or kicked anywhere; as-of before the rebuild's version errors,
 at or after it works and returns the correct, rebuilt value, including for
-the very key that triggered the rebuild).
+the very key that triggered the rebuild); `tests/poisoned.rs` (a post-block
+live map more than four doublings of a 2-slot table could ever hold, by
+pigeonhole rather than chance, exhausts every attempt; the server reports
+`RebuildStillFull`, then `ServerPoisoned` on every later call).
 
 ## The `eth_getBalance` geometry
 
