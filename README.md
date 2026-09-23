@@ -1,18 +1,25 @@
 # Rewind and Replay: incremental and time-travel PIR
 
-Rewind and Replay is a private information retrieval (PIR) construction that
-keeps a client's preprocessed hint fixed while the server-side database
-changes underneath it. Rather than re-issuing a new hint after every batch of
-inserts, updates, and deletes, the client folds a compact transcript of the
-changes back onto an already-decoded answer — Rewind — recovering exactly
-what the current answer would have decoded to at the hint's own, older
-version, no matter how stale that hint has grown.
+A preprocessing index PIR — FrodoPIR or SimplePIR — binds its client-side
+hint to one fixed state of the server's database, so any later insert,
+update, or delete would normally force the hint itself to be patched, at a
+cost of `n` multiply-adds per changed cell. Rewind and Replay is a
+construction that avoids that: instead of patching the hint, the client
+corrects the server's raw, undecoded answer, subtracting the query's own
+share of everything that changed since the hint was taken — one
+multiply-add per changed cell — which yields exactly the answer the server
+would have produced back when the hint was taken. Recover then decodes that
+corrected answer with the same, unchanged hint.
 
-The same mechanism runs the other way: Replay moves a rewound answer forward
-to any recorded version of the database, turning an incremental index PIR
-into a time-travel index PIR — a client can ask "what was this record at
-version t" as cheaply as it can ask about the present. The same Rewind/Replay
-pair extends to a time-travel keyword PIR over a segmented cuckoo filter,
+Replay is a separate, cheaper step on the decoded record itself, not on the
+LWE answer: it adds the record's own accumulated change to move the decoded
+value from the hint's version to whichever version the client actually
+wants, and it can stop at any version still kept in the archive, not only
+the present one. Because Replay can land on any retained version, the same
+Rewind/Recover/Replay steps also give a time-travel index PIR: the server
+always answers at its current database state, and never learns which
+record, or which version of it, the client is reading. The same pair
+extends to a time-travel keyword PIR over a segmented cuckoo filter,
 illustrated by an `eth_getBalance` workload.
 
 Status: under construction — see the implementation plan.
