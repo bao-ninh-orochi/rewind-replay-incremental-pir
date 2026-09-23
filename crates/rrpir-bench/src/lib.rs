@@ -20,6 +20,7 @@
 //! | [`mod@env`] | [`env::RunMeta`], the `git_commit`/`machine` provenance columns |
 //! | [`error`] | [`BenchError`] |
 //! | [`measure`] | [`measure::measure`]/[`measure::Stats`], the warm-up-then-repeat timing harness |
+//! | [`throughput`] | [`throughput::answer_bytes`], the cells-vs-logical byte counts behind `Answer`'s GB/s columns |
 //! | [`workload`] | seeded synthetic records and change sets |
 //!
 //! Bench targets (`benches/`, `harness = false`) are declared in
@@ -33,6 +34,7 @@ pub mod csv;
 pub mod env;
 pub mod error;
 pub mod measure;
+pub mod throughput;
 pub mod workload;
 
 pub use error::BenchError;

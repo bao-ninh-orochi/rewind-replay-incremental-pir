@@ -9,10 +9,12 @@
 //! FrodoPIR Fig. 1 query-precomputation pair): `Setup` (timed once, serial
 //! -- never `setup_parallel`, which exists only for untimed preambles
 //! elsewhere), `Query`, `Answer` (+ throughput in GB/s, both a raw
-//! cell-matrix and a logical-database framing), `Recover`, and their
-//! precomputed-query counterparts `prepare`/`query_prepared`/
-//! `recover_prepared`. `Rewind`, `Replay`, and the hint patch are the other
-//! half of Table 1 (`t1_staleness_ops`, not yet implemented).
+//! cell-matrix and a logical-database framing -- see
+//! `rrpir_bench::throughput` for exactly what each counts and why they
+//! differ), `Recover`, and their precomputed-query counterparts
+//! `prepare`/`query_prepared`/`recover_prepared`. `Rewind`, `Replay`, and the
+//! hint patch are the other half of Table 1 (`t1_staleness_ops`, not yet
+//! implemented).
 //!
 //! Each run resolves one paper config (`--config`) to `(LweConfig, Layout)`
 //! and dispatches to that config's own scheme (`Frodo` or `Simple`),
@@ -40,6 +42,7 @@ use rrpir_bench::configs::{PaperConfig, SchemeKind, by_name};
 use rrpir_bench::csv::CsvSink;
 use rrpir_bench::env::RunMeta;
 use rrpir_bench::measure::{Stats, measure};
+use rrpir_bench::throughput;
 use rrpir_bench::workload::{random_records, seeded_rng};
 use rrpir_lwe::{
     Answer, Database, Frodo, LweScheme, PreparedState, Simple, answer, prepare, query,
@@ -202,17 +205,17 @@ fn run<S: LweScheme>(
     });
 
     // Answer: the same query object is reused (building it is data setup,
-    // not the timed operation); + GB/s in two framings.
+    // not the timed operation); + GB/s in two framings (rrpir_bench::throughput
+    // -- cells_bytes is the full stored rho*omega matrix, logical_bytes is
+    // num_records*record_bits/8, deliberately not layout.record_cells()*
+    // plaintext_bits, which over-counts whenever plaintext_bits does not
+    // evenly divide record_bits, e.g. frodo-16/frodo-18/simple-18).
     let answer_stats = measure(warmup, reps, || {
         answer(black_box(&bundle.db), black_box(&query_obj))
             .expect("answer at a self-checked config cannot fail")
     });
     let answer_s = answer_stats.median_ns / 1.0e9;
-    let cells_bytes = u64::from(layout.rows()) * u64::from(layout.cols()) * 4;
-    let logical_bytes = u64::from(layout.num_records())
-        * u64::from(layout.record_cells())
-        * u64::from(config.plaintext_bits())
-        / 8;
+    let (cells_bytes, logical_bytes) = throughput::answer_bytes(&layout, cfg.record_bits);
     let answer_gbps_cells = cells_bytes as f64 / answer_s / 1.0e9;
     let answer_gbps_logical = logical_bytes as f64 / answer_s / 1.0e9;
 
