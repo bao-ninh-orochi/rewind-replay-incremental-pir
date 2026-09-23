@@ -1,0 +1,182 @@
+# Time-travel keyword PIR: the KV-SCF composition, Theorem 7.1, and `eth_getBalance`
+
+Paper §7 ("Time-Travel Keyword PIR") and §9 ("Application: Private
+`eth_getBalance` across History"), each claim stated as in
+`paper/main/main.tex`, with a proof sketch, what enforces it in
+`rrpir-keyword`, and the test that checks it. Notation follows
+`docs/math.md`/`docs/time-travel.md`: `d` is the KV-SCF's arity, `z` its
+bucket size, `f` its fingerprint width, `k` the current version, `t` an
+as-of query's target version. This file adds `N` for one segment's bucket
+count (`segment_size`; the construction's own "d segments of N buckets") and
+`X_t` for the set of keys the filter holds at version `t`.
+
+## Segments as index PIRs over buckets, one version counter and pin
+
+The KV-SCF spreads key-value pairs over `d` segments of `N` buckets each,
+`z` slots per bucket. Key `x` has one fixed candidate bucket per segment,
+`i_σ(x) ∈ [σN, (σ+1)N)`; a keyword query is `d` index queries, one per
+segment, and the client scans the `dz` recovered slots for `x`'s
+fingerprint. This crate runs, in every segment, the updatable index PIR of
+§4 with the version archive and as-of query of §6 (`rrpir-timetravel` over
+`rrpir-uipir`) — record `j` of segment `σ`'s index PIR *is* bucket `σN+j`,
+`w = z·`cells-per-slot cells copied verbatim from the KV-SCF's own packed
+representation. A keyword mutation (`insert`/`update`/`delete`) rewrites
+`O(1)` buckets — at most `MaxKicks+1` for an insert that relocates entries
+along its cuckoo path — and every segment folds its own transcript (empty
+if untouched) into its own `F_σ`; all segments share one version counter
+and one pin.
+
+**Enforced by**: [`KeywordServer::apply_block`](../crates/rrpir-keyword/src/server.rs)
+validates a block of [`KeywordOp`](../crates/rrpir-keyword/src/op.rs)s
+against the live key-value map (the source of truth — the KV-SCF store
+holds only fingerprints and packed values), applies them to the store,
+groups `drain_mutations()`'s touched buckets by
+`(bucket/segment_size, bucket%segment_size)`, and issues one whole-record
+`Update` per touched bucket to that segment's `rrpir_uipir::Server` —
+*every* segment calls `apply_batch` every block, even with an empty
+`Vec<Update>`, so the `d` version counters can never drift apart.
+[`KeywordClient::apply`](../crates/rrpir-keyword/src/client.rs) pre-checks
+every segment's expected next version before applying any of them.
+
+**Tested by**: `tests/shared_state.rs::empty_block_advances_every_segment`
+(a block with no ops still produces one empty transcript per segment and
+advances the version by one); `tests/shared_state.rs::segments_share_version_and_pin`
+(a mix of single-segment and empty blocks; every transcript in one `Block`
+carries the same version, and `KeywordClient::apply` — which would report
+`Desynchronized`/`VersionMismatch` the moment two segments disagreed —
+never errors across the run).
+
+## The as-of keyword query
+
+Steps 1-3 of the index PIR's as-of query (Fig. 5, `docs/time-travel.md`)
+run in each segment unchanged, recovering the candidate bucket at the
+pin; step 4 moves each bucket to version `t`. The client then scans the
+`d` recovered buckets' `dz` slots for `x`'s fingerprint, exactly as the
+KV-SCF's own (non-time-travel) scan does at whichever version they were
+moved to.
+
+*Why a relocation cannot break this.* A cuckoo relocation moves an entry
+only between the candidate buckets of its own key — fixed for the
+filter's lifetime — and is an ordinary bucket rewrite in the transcript.
+So at every version `t` since the last rebuild, `x` (if present) lies in
+one of the `d` buckets the client already recovered and moved to `t`;
+there is no other bucket it could be hiding in.
+
+**Enforced by**: [`KeywordClient::query`](../crates/rrpir-keyword/src/client.rs)
+computes `x`'s candidate buckets once, via `CuckooParams::candidate_buckets`
+(the same pure function the KV-SCF's own `insert`/`get` use — this crate
+never re-derives its own notion of "which buckets"); `finish_as_of`/
+`finish_current` run `TimeTravelClient::finish_as_of`/`finish_current` per
+segment and then `scan` every slot of every recovered bucket via
+`unpack_slot_cells`, returning the first fingerprint match's value or
+`None`.
+
+**Tested by**: `tests/theorem_7_1.rs::theorem_7_1_as_of_matches_reference_every_version_*`
+(random keyword op sequences on a small, high-load table — so relocations
+happen — checked against a plain per-version reference map, every key
+present or absent, at every version since the last rebuild; both backends
+at a toy `n`, plus one run at a deployed `n`; non-vacuity asserted: at
+least one present `(key, version)` pair and more than one distinct value
+observed); `tests/relocation.rs::relocation_stays_in_candidate_buckets`
+(a forced or highly-loaded KV-SCF run, independent of this crate's own
+client/server, confirming every relocated entry's fingerprint is still
+found within its own candidate buckets); `tests/presence.rs::absent_keys_return_bottom`
+(a key never inserted, and a key inserted then deleted, both decode to
+`None`); `tests/theorem_7_1.rs::query_independent_of_target_version` (the
+keyword query sent to the server does not depend on which `t` the caller
+will later ask for — mirrors `rrpir-timetravel`'s own test of the same
+name, one layer up); `tests/history.rs::history_matches_reference` (one
+query's `history()` — the union of every segment's own change versions,
+paired with the value at each — matches a step-by-step reference, and is
+constant between change versions); `tests/validity.rs::invalid_block_is_rejected_atomically`.
+
+## Theorem 7.1's two failure terms and the κ split
+
+For a key present at `t`: wrong value with probability at most `dδ +
+|X_t|·2^-f/N`. For a key absent: a value at all with probability at most
+`dδ + dz·2^-f`. The first summand in both is the index PIR's own decode
+failure, union-bounded over the `d` segments; the second is the KV-SCF's
+fingerprint-collision term.
+
+This crate splits the `κ`-bit combined budget in half, `κ+1` each, and
+checks the filter term is config-only (no need to know `|X_t|` at
+deployment time): since a filter can never hold more than `dNz` keys
+(its own total slot count), `|X_t| ≤ dNz` always, so `|X_t|/N ≤ dz`
+always — the present-key term is dominated by the absent-key term at
+every load up to capacity. So [`KeywordConfig::validate`](../crates/rrpir-keyword/src/config.rs)
+gates on `filter_term_absent = log2(dz) - f ≤ -(κ+1)` alone; the index
+term gets the rest via [`derive_pb`](../crates/rrpir-keyword/src/server.rs),
+`max_plaintext_bits::<S>(κ+1, |pb| { w = z·⌈(f+v)/pb⌉;
+Geometry{ rows: Layout::for_scheme::<S>(N, w).rows(), cells_decoded: d·w } })`
+— `cells_decoded = d·w` because one keyword query decodes `d` records
+total (one per segment), the same union bound the `dδ` term needs.
+
+**Enforced by**: `KeywordConfig::validate`, `derive_pb` (both above).
+
+**Tested by**: `config::tests::config_refuses_filter_term_above_budget` (a
+tiny `f` is refused at both tested arities, `d=2` and `d=4`);
+`config::tests::present_key_term_never_exceeds_absent_key_term_within_capacity`
+(the domination argument, checked numerically over a spread of loads);
+`config::tests::t6_geometry_achieves_kappa_40` (the T6 geometry — `f=64`,
+a 112-bit value, `pb` selected `=8` ⇒ 22 cells/slot, matching the CANS
+deployment's own slot width — meets both `κ+1` budgets, hence the
+combined `κ=40`).
+
+## Rebuilds
+
+When an insert overflows the filter, it is rebuilt at twice the buckets
+with fresh hashing, re-hashing every key into new buckets. Transcripts
+name buckets, so they cannot carry one across a rebuild: time travel
+reaches only the versions since the last rebuild.
+
+**Enforced by**: [`KeywordServer::apply_block`](../crates/rrpir-keyword/src/server.rs)
+catches `CuckooError::TableFull` from the store, computes the **post-block**
+live key-value map (the block's ops replayed onto a clone of the
+pre-block map — this already includes the insert that overflowed the old,
+too-small store, since the *map* has no capacity limit, only the *filter*
+does), re-derives `plaintext_bits`/`Layout` at the doubled `num_buckets`,
+builds a fresh store, inserts every live key into it, `Setup`s every
+segment fresh (new seeds) at version `k+1`, and bumps the epoch — emitting
+`KeywordItem::Rebuild` instead of a block transcript.
+[`KeywordClient::apply`](../crates/rrpir-keyword/src/client.rs)'s `Rebuild`
+case replaces the whole client, `TimeTravelClient::new` pinned at `k+1`
+per segment, so `reach()` starts there.
+
+**Tested by**: `tests/rebuild.rs::rebuild_resets_reach` (a degenerate
+2-bucket, 1-slot table where a 3rd distinct key deterministically cannot
+be placed or kicked anywhere; as-of before the rebuild's version errors,
+at or after it works and returns the correct, rebuilt value, including for
+the very key that triggered the rebuild).
+
+## The `eth_getBalance` geometry
+
+The CANS 2026 deployment answers `eth_getBalance` at the current block
+only: a `(d,z)=(2,4)` KV-SCF, keyed by address, SimplePIR per segment, a
+32-bit fingerprint plus a verified 32-bit key tag inside a 144-bit value.
+Composed with time travel (§7), each finalized block is one batch, and
+`eth_getBalance(a,t)` becomes the as-of keyword query of `(a,t)`, `⊥` read
+as a zero balance.
+
+This crate takes the equivalent, simpler route Theorem 7.1 speaks about
+directly: a wider `f=64` fingerprint in place of the in-value key tag, and
+a 112-bit value (balance 96 bits ‖ a plain 16-bit integrity checksum — see
+`crates/rrpir-keyword/CLAUDE.md` for why the checksum is not a security
+mechanism). At `pb=8` this is exactly the deployment's own slot geometry
+(`⌈(64+112)/8⌉ = 22` cells/slot, same as `⌈(32+144)/8⌉`), the same `2^-64`
+per-slot collision probability, and the same transcripts (an update
+rewrites the balance and checksum cells only; fingerprints never change on
+update).
+
+The workload's per-block insert/update/delete counts are replayed from
+the CANS deployment's own 959-block mainnet measurement window
+(`crates/rrpir-keyword/data/eth_getbalance_blocks.csv`, provenance in its
+header); addresses and balances are synthetic
+([`WorkloadGenerator`](../crates/rrpir-keyword/src/workload/generator.rs)).
+
+**Tested by**: `workload::value::tests::workload_value_codec_round_trip`
+(balance ‖ checksum round-trips; a corrupted checksum or balance byte
+decodes as `ChecksumMismatch`, never as a — silently wrong — balance);
+`workload::generator::tests::workload_block_counts_are_honoured`;
+`workload::tests::trace_loads_expected_row_count`. `examples/eth_getbalance.rs`
+runs a small end-to-end deployment against the first several trace blocks
+and prints one address's whole historical balance from one query.
