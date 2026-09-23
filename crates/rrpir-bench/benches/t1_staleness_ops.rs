@@ -48,12 +48,21 @@
 //!
 //! `rewind_full_ns`/`rewind_restricted_ns` each run on a fresh, pre-built
 //! copy of the current answer per repetition (both mutate in place).
-//! `patch_ns` (`Client::move_pin_by_patch`) needs a fresh `Client` whose `F`
-//! already matches this grid point's accumulated staleness: every growth
-//! batch's transcript is kept, and a pool of `warm-up+reps` fresh `Client`s
-//! -- each replayed through every kept transcript, untimed -- is built
-//! ahead of the timed loop, exactly as `t1_lwe_ops` pools prepared pairs.
-//! `service_patch_ns` and `repair_ns` are measured against *this grid
+//! `patch_ns` (the patch half of `Client::move_pin_by_patch`: `H <- H +
+//! A*F`, `rrpir_lwe::patch_hint`) is timed directly on a pool of cloned
+//! `Hint`s sharing the one canonical `PublicMatrix`, with this grid
+//! point's whole accumulated `F` (`Staleness::to_cell_deltas`) built once,
+//! outside the timer -- **never** a pool of full `Client`s, each of which
+//! would expand and own an *independent* `rho*n` matrix (`frodo-18`:
+//! about 1.6 GB apiece; `warmup+reps` simultaneous copies does not fit a
+//! 16 GiB machine and silently corrupts the measurement with swap I/O --
+//! an earlier version of this bench did exactly that, caught by comparing
+//! this column against `service_patch_ns_per_cell`, which already used
+//! the shared-matrix pattern and was unaffected). A one-off, untimed
+//! self-check per grid point confirms a real `Client::move_pin_by_patch`
+//! call lands on the same hint, bit for bit, as this extracted
+//! computation. `service_patch_ns` and `repair_ns` are measured against
+//! *this grid
 //! point's own batch* only (not the accumulated total), mirroring how a
 //! real always-on hint service or a queued prepared pair is kept in step
 //! batch by batch, never left with a backlog; each still runs on
@@ -70,10 +79,12 @@
 //! # Self-checks
 //!
 //! Phase A: after applying the batch, a fresh `Client` folds the same
-//! transcript and its `version()` matches the server's. Phase B: at the
-//! largest achieved `c` for each spread, the full `Rewind`+`Recover`+
-//! `Replay` pipeline reproduces the live database's value at the queried
-//! index bit for bit.
+//! transcript and its `version()` matches the server's. Phase B: at every
+//! grid point, a real (unpooled) `Client::move_pin_by_patch` call's
+//! resulting hint is checked against `patch_hint` applied to the same
+//! deltas, bit for bit (see `patch_ns` above); at the largest achieved `c`
+//! for each spread, the full `Rewind`+`Recover`+`Replay` pipeline
+//! reproduces the live database's value at the queried index bit for bit.
 //!
 //! # Expected wall-clock
 //!
@@ -86,6 +97,14 @@
 //! this term -- not a hang; `dev-frodo`/`dev-simple` (`scripts/smoke.sh`)
 //! finish in well under a second, since `c` there is capped by a much
 //! smaller `N̂*w`.
+//!
+//! # Peak memory
+//!
+//! Dominated by this run's own single `PublicMatrix` (`rho*n*4` bytes,
+//! shared by every pooled `Hint`/prepared pair/self-check `Client`) plus
+//! one `Database` (`rho*omega*4` bytes) -- `frodo-18` is the largest at
+//! about 1.6 GB for the matrix; every other paper config is well under
+//! 200 MB. See `REPRODUCIBILITY.md` for the measured peak per config.
 
 use clap::Parser;
 use rrpir_bench::cli::CommonArgs;
@@ -553,30 +572,74 @@ fn run<S: LweScheme>(
                 )
             });
 
-            // -- patch_ns_per_cell: a pool of fresh Clients, each replayed
-            // through every kept transcript (untimed, hence new_parallel --
-            // a bench-preamble path, never a measured one), then one timed
-            // move_pin_by_patch per repetition.
-            let mut client_pool: Vec<Client<S>> = (0..total)
-                .map(|_| {
-                    let mut c = Client::<S>::new_parallel(&public, 0);
-                    for t in &growth_transcripts {
-                        c.apply_transcript(t)
-                            .expect("replaying our own transcripts cannot fail");
-                    }
-                    c
-                })
-                .collect();
-            let mut patch_ops = 0usize;
+            // -- patch_ns_per_cell: the patch half of Client::move_pin_by_patch
+            // (H <- H + A*F, rrpir_lwe::patch_hint) timed directly, on a pool
+            // of cloned Hints sharing ONE PublicMatrix -- never a pool of full
+            // Clients. A pool of `total` Clients each built via `new_parallel`
+            // would each expand and own an *independent* rho*n matrix
+            // (frodo-18: ~1.6 GB apiece; `total` = warmup+reps simultaneous
+            // copies does not fit a 16 GiB machine and silently corrupts this
+            // measurement with swap I/O -- exactly what this comment now
+            // documents, found by comparing this column against
+            // service_patch_ns_per_cell above, which already used the
+            // shared-matrix/cloned-Hint pattern for the server's own patch
+            // and was unaffected). `patch_deltas` (this grid point's whole
+            // accumulated F, sorted) is built once, outside the timer, from
+            // the same `staleness` this grid point's Rewind/Replay
+            // measurements above already computed -- exactly the value
+            // `Client::move_pin_by_patch` itself would compute via
+            // `Staleness::to_cell_deltas`.
+            let patch_deltas = staleness.to_cell_deltas();
+            let patch_hint_before = base.hint.clone();
+            let mut patch_pool: Vec<Hint> = (0..total).map(|_| patch_hint_before.clone()).collect();
             let patch_stats = measure(warmup, reps, || {
-                let mut c = client_pool.pop().expect("pool sized to warmup+reps");
-                let ops = c
+                let mut h = patch_pool.pop().expect("pool sized to warmup+reps");
+                patch_hint(
+                    black_box(&base.params),
+                    black_box(&base.matrix),
+                    &mut h,
+                    black_box(&patch_deltas),
+                )
+                .expect("patch_hint on our own deltas cannot fail");
+                black_box(h)
+            });
+            let patch_ops = n * patch_deltas.len();
+            debug_assert_eq!(patch_ops, n * c);
+
+            // Self-check (untimed, once per grid point): a real Client's
+            // move_pin_by_patch -- the actual production code path, never
+            // pooled -- lands on the same hint, bit for bit, as the extracted
+            // computation just timed above. Confirms the timed computation is
+            // faithful to what a client actually does, not merely to what
+            // this bench assumes it does.
+            {
+                let mut real_client = Client::<S>::new_parallel(&public, 0);
+                for t in &growth_transcripts {
+                    real_client
+                        .apply_transcript(t)
+                        .expect("replaying our own transcripts cannot fail");
+                }
+                real_client
                     .move_pin_by_patch()
                     .expect("patch at a self-checked config cannot fail");
-                patch_ops = ops;
-                black_box((c, ops))
-            });
-            debug_assert_eq!(patch_ops, n * c);
+                let mut expected_hint = patch_hint_before.clone();
+                patch_hint(
+                    &base.params,
+                    &base.matrix,
+                    &mut expected_hint,
+                    &patch_deltas,
+                )
+                .expect("patch_hint on our own deltas cannot fail");
+                assert_eq!(
+                    real_client.hint(),
+                    &expected_hint,
+                    "{}/{}: spread={spread:?} c={c}: Client::move_pin_by_patch's hint differs \
+                     from patch_hint applied to the same deltas -- the timed measurement above \
+                     would not be measuring the real code path",
+                    cfg.name,
+                    S::NAME
+                );
+            }
 
             let mut row = common_prefix::<S>(cfg, config, layout, common, &meta, tau, k_cells);
             row.push(String::new()); // update_kind
