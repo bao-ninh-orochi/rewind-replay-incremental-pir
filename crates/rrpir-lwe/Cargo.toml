@@ -1,0 +1,21 @@
+[package]
+name        = "rrpir-lwe"
+description = "FrodoPIR + SimplePIR base LWE index PIR: setup, query, answer, recover, entry-level hint patch"
+
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+repository.workspace   = true
+license.workspace      = true
+publish.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rand        = { workspace = true }
+rand_chacha = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

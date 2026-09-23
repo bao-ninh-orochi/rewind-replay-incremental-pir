@@ -1,0 +1,20 @@
+# Rust build artefacts
+/target
+
+# Benchmark output — regenerate via scripts/bench.sh; not tracked.
+/results/
+
+# rustfmt backup files
+**/*.rs.bk
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Local cargo config
+.cargo/config.toml
+
+# reference papers
+*.pdf

@@ -1,0 +1,14 @@
+rewind-replay-incremental-pir
+Copyright (c) 2026 Orochi Network
+
+This product includes software derived from:
+
+    IKPIR (RisePIR)
+    https://github.com/orochi-network/IKPIR
+    Copyright (c) 2025-2026 Orochi Network
+    Licensed under the Apache License, Version 2.0.
+
+Files derived from it carry a `PORTED-FROM` header naming the source path and the
+commit they were copied from. They are, in full:
+
+    (none yet)

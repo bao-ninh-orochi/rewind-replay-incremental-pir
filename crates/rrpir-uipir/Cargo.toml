@@ -1,0 +1,22 @@
+[package]
+name        = "rrpir-uipir"
+description = "Updatable index PIR: transcripts, DBMutation, Staleness, Rewind, Replay, server/client, pin moves"
+
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+repository.workspace   = true
+license.workspace      = true
+publish.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rrpir-lwe = { workspace = true }
+rand      = { workspace = true }
+
+[dev-dependencies]
+proptest    = { workspace = true }
+rand_chacha = { workspace = true }

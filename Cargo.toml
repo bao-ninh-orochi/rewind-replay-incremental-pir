@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members  = ["crates/*"]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.98"
+authors      = ["Bao Ninh <bao.ninh@orochi.network>"]
+repository   = "https://github.com/bao-ninh-orochi/rewind-replay-incremental-pir"
+license      = "Apache-2.0"
+# Research-paper companion code, pre-release: nothing is published to crates.io.
+publish      = false
+
+[workspace.dependencies]
+rrpir-lwe        = { path = "crates/rrpir-lwe",        version = "0.1" }
+rrpir-uipir      = { path = "crates/rrpir-uipir",      version = "0.1" }
+rrpir-iipir      = { path = "crates/rrpir-iipir",      version = "0.1" }
+rrpir-timetravel = { path = "crates/rrpir-timetravel", version = "0.1" }
+rrpir-keyword    = { path = "crates/rrpir-keyword",    version = "0.1" }
+rrpir-bench      = { path = "crates/rrpir-bench",      version = "0.1" }
+
+# rand 0.10 / rand_chacha 0.10 (latest stable pair, crates.io-verified at add
+# time): rand_chacha::ChaCha20Rng keeps `get_word_pos`/`set_word_pos`, the
+# seekable-stream property S1 needs to expand the LWE matrix in parallel,
+# bit-identically (disjoint keystream runs via `set_word_pos`).
+rand        = "0.10"
+rand_chacha = "0.10"
+clap        = { version = "4", features = ["derive"] }
+proptest    = "1"
+# Pinned to the IKPIR commit this paper's baseline is ported from (master plan
+# D7): canonical upstream of bao-ninh-orochi/IKPIR, same commit.
+segmented-cuckoo = { git = "https://github.com/orochi-network/IKPIR", rev = "fcfb2b540c1cfa92c2de5ec818db3aa9fc817395" }
+
+[workspace.lints.rust]
+unsafe_code            = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+todo         = "warn"
+dbg_macro    = "warn"
+print_stdout = "allow" # benches print their CSV rows to stdout
+
+[profile.release]
+lto           = "fat"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"
+debug    = true
+
+[profile.test]
+# Tests at the deployed LWE dimension must run in seconds, not minutes; keep
+# debug-assertions and overflow-checks on regardless — they catch arithmetic
+# bugs in the modular LWE code (release's default would silently wrap).
+opt-level         = 2
+debug-assertions  = true
+overflow-checks   = true
