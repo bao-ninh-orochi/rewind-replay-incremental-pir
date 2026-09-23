@@ -11,4 +11,25 @@ This product includes software derived from:
 Files derived from it carry a `PORTED-FROM` header naming the source path and the
 commit they were copied from. They are, in full:
 
-    (none yet)
+    crates/rrpir-lwe/src/arith.rs
+        <- crates/ikpir-common/src/backend/frodo/arith.rs
+    crates/rrpir-lwe/src/sampler.rs
+        <- crates/ikpir-common/src/backend/frodo/sampler.rs
+        <- crates/ikpir-common/src/backend/simple/sampler.rs
+    crates/rrpir-lwe/src/matvec.rs
+        <- crates/ikpir-common/src/backend/matvec.rs
+    crates/rrpir-lwe/src/parallel.rs
+        <- crates/ikpir-common/src/backend/parallel.rs
+    crates/rrpir-lwe/src/noise.rs
+        <- crates/ikpir-common/src/pir_params.rs
+    crates/rrpir-lwe/src/pir.rs
+        <- crates/ikpir-common/src/backend/frodo/backend.rs
+        <- crates/ikpir-common/src/backend/simple/backend.rs
+    crates/rrpir-lwe/src/prepared.rs
+        <- crates/ikpir-common/src/backend/frodo/backend.rs
+        <- crates/ikpir-common/src/backend/simple/backend.rs
+    crates/rrpir-lwe/src/patch.rs
+        <- crates/ikpir-common/src/backend/patch.rs
+
+All at commit fcfb2b540c1cfa92c2de5ec818db3aa9fc817395. Each file's own
+header records exactly what changed from the source.
