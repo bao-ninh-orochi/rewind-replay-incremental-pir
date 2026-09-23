@@ -1,0 +1,228 @@
+//! [`IncClient`] — the client side of an IIPIR deployment (paper §5).
+//!
+//! # Purpose
+//!
+//! Wraps a `rrpir-uipir` [`Client`] with the two things the §5 reduction
+//! adds: folding in a [`StreamItem`] (a resize, a growth, or an ordinary
+//! batch — [`crate::IncServer::apply`]'s output) and decoding the all-zero
+//! record back to `⊥` (`None`) after `Recover`+`Replay`.
+//!
+//! # Design / architecture
+//!
+//! - **A resize is a scheduled pin move (paper §6.3).** [`IncClient::apply`]
+//!   on [`StreamItem::Resize`] does not patch or download a hint into the
+//!   existing `Client` — it rebuilds one from scratch via [`Client::new`],
+//!   pinned at the resize's version (`F ← ∅`), exactly as every other
+//!   client does at the same version, so all clients agree on the new
+//!   layout without any of them needing the old one's `F`.
+//! - **`IncClient` adds no query-time cost.** `query`/`finish` delegate
+//!   straight to the inner `Client`; only `finish`'s return value differs
+//!   (`Option<Vec<u32>>` instead of `Vec<u32>`), by one all-zero check.
+//! - **[`IndexReader`] makes `IncClient` interchangeable with `Client`**
+//!   for `rrpir-timetravel` (Theorem 6.1: "the construction of §4, or the
+//!   IIPIR of §5 over it"), with `Record = Option<Vec<u32>>`.
+//!
+//! # Complexity
+//!
+//! `apply`: `O(1)` plus the delegated call's cost (a resize is a full
+//! `Client::new`, `Θ(ρn)` to expand the public matrix; a growth or a batch
+//! is exactly `Client::grow_rows`/`apply_transcript`'s cost). `query`/
+//! `finish`: exactly `Client::query`/`finish`'s cost, per Theorem 5.1.
+//!
+//! # Related files
+//!
+//! - [`crate::server::IncServer`] — produces the [`StreamItem`]s this
+//!   module consumes.
+//! - `rrpir_uipir::IndexReader` — the trait this module implements, for
+//!   `rrpir-timetravel`.
+
+use crate::error::IipirError;
+use crate::server::StreamItem;
+use rand::CryptoRng;
+use rrpir_lwe::LweScheme;
+use rrpir_uipir::{
+    Client, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness, Transcript, UipirError,
+};
+
+/// The client side of an IIPIR deployment: a `rrpir-uipir` [`Client`] plus
+/// `⊥`-decoding and [`StreamItem`] handling.
+pub struct IncClient<S> {
+    inner: Client<S>,
+}
+
+impl<S: LweScheme> IncClient<S> {
+    /// Bootstrap from a [`SetupPublic`] bundle, pinned at `pin`.
+    pub fn new(public: &SetupPublic<S>, pin: u32) -> Self {
+        Self {
+            inner: Client::new(public, pin),
+        }
+    }
+
+    /// Fold one [`StreamItem`] from [`crate::IncServer::apply`] into this
+    /// client, in the order the server produced it.
+    ///
+    /// - [`StreamItem::Resize`][]: rebuild the inner client from `public`,
+    ///   pinned at `version` (a scheduled pin move, paper §6.3: `F ← ∅`).
+    /// - [`StreamItem::Grow`][]: [`Client::grow_rows`] — hint, pin, and `F`
+    ///   unchanged (Remark 5.3).
+    /// - [`StreamItem::Batch`][]: [`Client::apply_transcript`]
+    ///   (`StalenessUpdate`).
+    ///
+    /// # Errors
+    ///
+    /// [`IipirError::VersionMismatch`] if a `Resize`'s version does not
+    /// equal this client's current tracked version; otherwise a wrapped
+    /// [`UipirError`] from the delegated call.
+    pub fn apply(&mut self, item: &StreamItem<S>) -> Result<(), IipirError> {
+        match item {
+            StreamItem::Resize { version, public } => {
+                if *version != self.inner.version() {
+                    return Err(IipirError::VersionMismatch {
+                        expected: self.inner.version(),
+                        got: *version,
+                    });
+                }
+                self.inner = Client::new(public, *version);
+                Ok(())
+            }
+            StreamItem::Grow(event) => {
+                self.inner.grow_rows(event)?;
+                Ok(())
+            }
+            StreamItem::Batch(trans) => {
+                self.inner.apply_transcript(trans)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// `Query(slot)` — delegates to the inner UIPIR.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::query`].
+    pub fn query<R: CryptoRng + ?Sized>(
+        &mut self,
+        slot: u32,
+        rng: &mut R,
+    ) -> Result<Pending, IipirError> {
+        Ok(self.inner.query(slot, rng)?)
+    }
+
+    /// `Rewind + Recover + Replay`, then decode: the all-zero record
+    /// becomes `⊥` (`None`); every other value is `Some`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::finish`].
+    pub fn finish(&self, p: &Pending, a: &ServerAnswer) -> Result<Option<Vec<u32>>, IipirError> {
+        let v = self.inner.finish(p, a)?;
+        Ok(crate::decode_bottom(v))
+    }
+
+    /// The underlying UIPIR client.
+    pub fn inner(&self) -> &Client<S> {
+        &self.inner
+    }
+
+    /// Mutable access to the underlying UIPIR client.
+    pub fn inner_mut(&mut self) -> &mut Client<S> {
+        &mut self.inner
+    }
+}
+
+impl<S: LweScheme> IndexReader for IncClient<S> {
+    type Record = Option<Vec<u32>>;
+    type Pending = Pending;
+
+    fn version(&self) -> u32 {
+        self.inner.version()
+    }
+
+    fn pin(&self) -> u32 {
+        self.inner.pin()
+    }
+
+    fn staleness(&self) -> &Staleness {
+        self.inner.staleness()
+    }
+
+    fn plaintext_bits(&self) -> u32 {
+        self.inner.params().config().plaintext_bits()
+    }
+
+    fn record_cells(&self) -> u32 {
+        self.inner.params().layout().record_cells()
+    }
+
+    fn num_records(&self) -> u32 {
+        self.inner.params().layout().num_records()
+    }
+
+    fn apply_transcript(&mut self, t: &Transcript) -> Result<(), UipirError> {
+        self.inner.apply_transcript(t)
+    }
+
+    fn read_at_pin(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError> {
+        IndexReader::read_at_pin(&self.inner, p, a)
+    }
+
+    fn decode(&self, raw: Vec<u32>) -> Self::Record {
+        crate::decode_bottom(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rrpir_lwe::{Database, Frodo, Layout, LweConfig, setup};
+
+    fn deploy() -> (rrpir_uipir::Server<Frodo>, SetupPublic<Frodo>) {
+        let layout = Layout::new(4, 2, 1).unwrap();
+        let config = LweConfig::new(32, 8).unwrap();
+        let db = Database::from_records(layout, &[0, 0, 3, 4, 0, 0, 7, 8], 8).unwrap();
+        let built = setup::<Frodo>(config, db, [1u8; 32]).unwrap();
+        rrpir_uipir::Server::new(built, 0)
+    }
+
+    #[test]
+    fn apply_resize_rejects_wrong_version() {
+        let (_server, public) = deploy();
+        let mut client = IncClient::<Frodo>::new(&public, 0);
+        let item = StreamItem::Resize {
+            version: 5,
+            public: public.clone(),
+        };
+        assert_eq!(
+            client.apply(&item),
+            Err(IipirError::VersionMismatch {
+                expected: 0,
+                got: 5
+            })
+        );
+    }
+
+    #[test]
+    fn finish_decodes_all_zero_as_bottom_and_live_as_some() {
+        let (server, public) = deploy();
+        let mut client = IncClient::<Frodo>::new(&public, 0);
+        let mut rng = rand_chacha_test_rng();
+
+        let pending = client.query(0, &mut rng).unwrap();
+        let ans = server.answer(pending.query()).unwrap();
+        assert_eq!(client.finish(&pending, &ans).unwrap(), None);
+
+        let pending = client.query(1, &mut rng).unwrap();
+        let ans = server.answer(pending.query()).unwrap();
+        assert_eq!(client.finish(&pending, &ans).unwrap(), Some(vec![3, 4]));
+    }
+
+    fn rand_chacha_test_rng() -> rand_chacha::ChaCha20Rng {
+        use rand::SeedableRng;
+        rand_chacha::ChaCha20Rng::from_seed([9u8; 32])
+    }
+}

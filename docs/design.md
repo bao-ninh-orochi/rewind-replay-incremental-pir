@@ -98,3 +98,93 @@ with no maintenance beyond folding transcripts into `F`.
 
 Every violation above surfaces as a typed `UipirError`; none of them can
 panic or leave a partially applied batch or transcript in place.
+
+## rrpir-iipir (§5): the mutation stream and resizing
+
+`rrpir-iipir` wraps a `rrpir-uipir` `Server`/`Client` pair with slots, `⊥`, and
+resizing (paper §3.2/§5), reaching the inner pair only through its public API
+(Theorem 5.1). It never sees `D` or a transcript's bytes directly — every
+IIPIR batch is a dry run over slot occupancy, translated into an ordinary
+UIPIR batch and handed to the unchanged `Server::apply_batch`.
+
+### Data flow: one incremental batch
+
+```
+application                 IncServer                          IncClient
+    |                          |                                    |
+    |---- IncOp batch -------->|                                    |
+    |                          | dry run, in order, over a cloned   |
+    |                          | overlay of free/frontier:          |
+    |                          |  Insert    -> smallest free slot   |
+    |                          |  InsertAt  -> must be < start      |
+    |                          |              capacity and free     |
+    |                          |  Update    -> must be occupied     |
+    |                          |  Delete    -> must be occupied     |
+    |                          |    -- all-or-nothing, no resize --  |
+    |                          |    -- or real state touched yet -- |
+    |                          | R = final frontier                 |
+    |                          | R > capacity? resize (Prop 5.2 /   |
+    |                          |   Remark 5.3, below) --------------|--> Resize{version,public}
+    |                          |                                    |    or Grow(event)
+    |                          | translate: Insert*/Update ->       |
+    |                          |   Update{slot,value}; Delete ->    |
+    |                          |   Update{slot,0^w}                 |
+    |                          | apply through the inner            |
+    |                          | (unchanged) Server::apply_batch    |
+    |                          |------------- Batch(trans) -------->| apply_transcript
+    |                          | commit occupancy (free set) for    |
+    |                          | real, only now                     |
+```
+
+The dry run computes both the batch's validity *and* the capacity `R` it
+needs in one pass: `frontier` starts at the batch's starting capacity and
+only grows when an `Insert` finds the free overlay empty, so its final value
+already *is* `R` (Proposition 5.2) — no separate "largest slot touched"
+bookkeeping. Nothing in `IncServer` changes — not even the free set — until
+every op, and any resize, has succeeded; an invalid batch (or a resize the
+noise budget can't support) leaves capacity, occupancy, and the inner
+server's version exactly as they were.
+
+### A resize is a scheduled pin move
+
+Proposition 5.2's resize and Remark 5.3's growth each produce one
+`StreamItem` — `Resize { version, public }` or `Grow(event)` — *before* the
+triggering batch's own `Batch(trans)` item. Paper §6.3 identifies a resize as
+"a scheduled move for every client": `IncClient::apply` on `Resize` does not
+patch or download a hint into the client's existing state, it rebuilds the
+inner `Client` from scratch via `Client::new(public, version)`, exactly as a
+brand-new client at that version would. Every client that has faithfully
+applied every earlier `StreamItem` ends up in *identical* state after a
+resize, regardless of what its `F` held the instant before — there is no
+per-client migration logic to get right. `Grow` is gentler still: `Client::grow_rows`
+touches only the layout, leaving the hint, the pin, and `F` untouched
+(Remark 5.3), because appending all-zero rows to `D` leaves `A·D` unchanged.
+
+### The noise budget bounds unbounded resizing
+
+`Setup`'s correctness depends on a noise-tail bound that gets harder to meet
+as the row count grows (more rows sum more noise into each decode), for a
+`plaintext_bits` fixed once at the start of a deployment's life — fixed
+because changing it would change the cell decomposition `w` and break
+transcripts that name cells by index. So a deployment cannot, in general,
+resize forever at a fixed `plaintext_bits`: `IncServer` accepts an optional
+budget `κ` at `setup` and re-checks the *same* `plaintext_bits` against the
+*new* geometry (`rrpir_lwe::meets_budget`) on every `Rebuild`/`AppendRows`,
+rejecting with `CapacityExceedsParameters` rather than silently building a
+deployment whose correctness probability no longer meets its target. This is
+a documented limit a deployment is provisioned against (pick `plaintext_bits`
+for the largest row count ever expected — `rrpir_lwe::index_pir_params`/
+`ResizeMode::AppendRows`'s `max_rows`), not a bug the code should paper over.
+
+### Trust boundaries (ONR-005), IIPIR-specific
+
+| Boundary | Enforced in | Failure mode without it |
+|---|---|---|
+| An `IncOp` batch from an application | `IncServer::apply`'s dry run (validate-in-order-then-apply, atomic) | Writing past capacity, double-allocating a slot, or reviving `⊥` as live data |
+| A resize whose noise budget is unmet | `check_budget` before any resize mutates `self` | A deployment could silently decode incorrectly more often than its target `κ` allows |
+| `ResizeMode::AppendRows` past `max_rows` | `append_rows`'s row-count check | Growing past the row count `plaintext_bits` was chosen for |
+| A `StreamItem::Resize` at the wrong version | `IncClient::apply`'s version check | A client could adopt a `SetupPublic` describing a different database state than the one its `F` is relative to |
+
+Every violation above surfaces as a typed `IipirError`; the inner UIPIR's own
+boundaries (table above) still apply unchanged to every translated batch and
+transcript.

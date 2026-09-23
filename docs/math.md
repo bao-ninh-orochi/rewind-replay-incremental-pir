@@ -142,3 +142,157 @@ and this crate tests directly against `PinPolicy::BreakEven`:
   `2n−1`, `tests/policy.rs::break_even_fires_after_2n_minus_1_with_one_new_cell_per_query`.
 - "for a single changed cell the rule is 2-competitive" —
   `tests/policy.rs::break_even_is_2_competitive_for_a_single_cell`.
+
+## §3.2/§5 (incremental index PIR, `rrpir-iipir`, S3)
+
+Paper §3.2 states the IIPIR syntax; §5 states what the reduction from a UIPIR
+preserves and costs. Notation continues from §4 above: `N̂` is the IIPIR's slot
+count, `w` cells per record, `p` the plaintext modulus, `n` the LWE dimension.
+
+### Batch validity and `⊥` (§3.2)
+
+> An IIPIR has `N̂ ≥ N` slots, and an empty slot holds `⊥`, which `Setup`
+> stores as the all-zero record and the client decodes back to `⊥`. An
+> `insert` is then an `update` of an empty slot from `⊥` to a value, and a
+> `delete` an `update` back to `⊥`, so an IIPIR needs no further algorithm.
+> ... A batch of an IIPIR is valid if, applied in order, it inserts only into
+> empty slots and updates or deletes only filled ones, and if no insert or
+> update writes the all-zero record, which stands for `⊥`.
+
+**Enforced by**: `IncServer::apply`'s single in-order dry run
+(`crates/rrpir-iipir/src/server.rs`) over a cloned overlay of the free set
+(`free_overlay: BTreeSet<u32>`) plus a `frontier` counter standing for the
+unbounded run `N̂, N̂+1, …`: `Insert` allocates the overlay's minimum (or
+extends `frontier`), `InsertAt` requires the slot below the batch's *starting*
+capacity and present in the overlay, `Update`/`Delete` require it occupied
+(`< frontier` and absent from the overlay); every insert/update value is
+checked against `is_all_zero` (`crates/rrpir-iipir/src/lib.rs`).
+Nothing in `self` changes until the whole batch — including any resize — has
+been validated this way (ONR-005). `IncServer::setup` runs the same all-zero
+check on every live initial record.
+
+**Tested by**: `tests/batch_validity.rs::batch_validity_is_checked_in_order`
+(insert→delete the same slot valid; delete→insert valid; update/delete of an
+empty slot invalid; `InsertAt` into a filled slot invalid; a zero value
+invalid; `InsertAt` beyond the starting capacity invalid),
+`invalid_batch_changes_nothing`, `setup_rejects_all_zero_live_record`,
+`decode_all_zero_as_bottom`.
+
+### Theorem 5.1 (incremental from updatable)
+
+> If `Π` is a `δ`-correct, `(T,ε)`-secure, and updatable UIPIR on `N̂` records,
+> the reduction yields a `δ`-correct, `(T−O(M),ε)`-secure, and incremental
+> IIPIR with `N̂` slots, where `M` is the work of checking and translating the
+> adversary's batches.
+
+**Proof.** By induction over the batches, the database of `Π` is always the
+encoded database of the IIPIR, in which no live record is `0`. Correctness:
+`Π`'s online phase returns the encoded record except with probability `δ`,
+and decoding is the identity on live records and maps `0` to `⊥`. Security:
+an adversary against the IIPIR becomes one against `Π` that encodes its
+database, translates its batches, and forwards its challenges, in an
+identical game. Incrementality: translating a batch of `τ` operations costs
+`O(τw)`, and every other cost is `Π`'s.
+
+**Enforced by**: the reduction reaches `rrpir-uipir` only through its public
+API — `IncServer`/`IncClient` hold a *private* `inner: Server<S>`/`Client<S>`
+and expose it only via `inner()`/`inner_mut()`, never reimplementing or
+reaching past it — so "uses only the interface of a UIPIR" holds
+structurally, not by convention (`crates/rrpir-iipir/CLAUDE.md`). Translation
+is `IncServer::apply`'s dry run building one `rrpir_uipir::Update` per op
+(`O(w)` each, so `O(τw)` total), applied through the *unchanged*
+`Server::apply_batch`; decoding is `decode_bottom` (`crates/rrpir-iipir/src/lib.rs`,
+identity except mapping the all-zero record to `None`).
+
+**Tested by**: `tests/theorem_5_1.rs::theorem_5_1_matches_reference_model`
+(proptest: random sequences of `Insert`/`InsertAt`/`Update`/`Delete`,
+including re-inserts into slots freed earlier in the same run, both schemes,
+toy `n`, checked against a plain-Rust reference model with no crypto) and
+`theorem_5_1_matches_reference_model_deployed_n` (a fixed sequence at each
+scheme's deployed LWE dimension, since correctness established only at a toy
+dimension would leave `n`-dependent bugs unfound).
+
+### Proposition 5.2 (resizing)
+
+> Suppose inserts fill free slots in increasing order and that, when a batch
+> has more inserts than there are empty slots, the server first runs `Setup`
+> at capacity `2^m N̂` for the least `m ≥ 1` at which the batch is valid, with
+> a fresh seed and every slot index kept, and every client downloads the new
+> hint and moves its pin there. Then all resizes together cost `O(nw)` server
+> work per insert, plus about one `Setup` on the initial database, and each
+> client downloads one hint per resize.
+
+**Proof.** A resize to capacity `N̂'` costs one `Setup`, `O(nN̂'w)` server
+work. Capacities at least double, so all resizes together cost
+`O(nN̂_last w)` for the last capacity `N̂_last`. By the choice of the least
+`m`, more than `N̂_last/2` slots are live after the last resize, and they
+number at most the initial live count plus the number of inserts.
+"Capacity never shrinks: a client names a record by its slot, so slots cannot
+move, and freed slots are reused."
+
+**Enforced by**: `IncServer::apply`'s `least_doubling` computes exactly `m`
+(the least `m ≥ 1` with `2^m·N̂ ≥ R`, `R` the final `frontier` — see the batch
+validity section above for why `frontier` *is* `R`); the default
+`ResizeMode::Rebuild` (`fn rebuild`) draws a fresh seed
+(`rrpir_lwe::random_seed`), reads the current live records via the
+flat-window identity (`inner.db().cells()[..old_capacity*w]` —
+`rrpir_lwe::layout`'s module docs prove this slice *is* the record-major
+array for every layout), and runs `rrpir_lwe::setup` at the new capacity with
+the *same* `LweConfig`; the resulting `SetupPublic` is shipped as
+`StreamItem::Resize`, which every `IncClient::apply` adopts via a fresh
+`Client::new` — a scheduled pin move for every client (paper §6.3; see
+`docs/design.md`). Capacity is tracked only as
+`inner.params().layout().num_records()` and a `free: BTreeSet<u32>` that is
+only ever extended, never reset, so it cannot shrink.
+
+Unbounded resizing is conditional on the initial `plaintext_bits` having
+noise margin for the largest row count a deployment will ever reach:
+`meets_budget`'s bound is non-increasing in the row count (more rows sum more
+noise), so a `plaintext_bits` fixed once at `setup` — never renegotiated,
+since changing it would change the cell decomposition and break
+record-named transcripts — is eventually too generous for a large enough
+resize. `IncServer::apply` re-checks the same, fixed `plaintext_bits` against
+the *new* geometry on every `Rebuild`/`AppendRows`
+(`rrpir_lwe::meets_budget`), and rejects with `IipirError::CapacityExceedsParameters`
+rather than building a `Setup`/growing rows that would silently decode
+incorrectly more often than the deployment's target `κ` allows. This is the
+designed limit of how far one deployment can grow, not a bug.
+
+**Tested by**: `tests/prop_5_2.rs::prop_5_2_least_m_and_slots_kept`
+(the least `m` and every pre-resize value still readable at its slot),
+`prop_5_2_inserts_fill_smallest_free_slot_first`,
+`prop_5_2_clients_follow_resize` (a client that only ever calls
+`IncClient::apply` ends up agreeing with the server on every slot, old and
+new), `prop_5_2_amortized_setup_work_is_o_nw_per_insert` (measured
+`MutationOutcome::setup_work` over many single-insert batches, bounded
+against `O(nw)` per insert), `capacity_never_shrinks`,
+`simple_resize_resquares_layout` (`Simple`'s `ℓ` is recomputed fresh at the
+new capacity, never carried over), `resize_respects_noise_budget` (a `κ` that
+holds at the old capacity but not at the resize target is rejected, leaving
+the server completely unchanged).
+
+### Remark 5.3 (growing without a new hint)
+
+> If `A` is expanded from its seed column by column, appending all-zero rows
+> to `DB` leaves `A·DB` unchanged. A deployment whose parameters are fixed
+> for a maximal number of rows from the start can therefore grow by
+> appending empty rows, with no new hint and no new pin, sending only the
+> part of the query that covers the rows in use. This suits FrodoPIR, whose
+> rows are records; SimplePIR grows taller this way and still needs
+> occasional resizes to stay near square.
+
+**Enforced by**: `ResizeMode::AppendRows { max_rows }`'s `fn append_rows`
+computes the row target `⌈N̂'/ℓ⌉`, errors with
+`IipirError::GrowthExceedsMaxRows` if it exceeds the deployment's fixed
+`max_rows` (the reason `plaintext_bits` was chosen the way it was), otherwise
+calls only `rrpir_uipir::Server::grow_rows` — which zero-fills new rows and
+leaves every hint (service or client) untouched, since `A·D` only gains rows
+of zeros (`rrpir_lwe::Database::grow_rows`/`PublicMatrix::extend_to`, S1/S2's
+own guarantee, reused here unchanged) — and reports `StreamItem::Grow`, which
+`IncClient::apply` folds in via `Client::grow_rows` (hint, pin, and `F`
+untouched).
+
+**Tested by**: `tests/remark_5_3.rs::remark_5_3_append_rows_keeps_hint_and_pin`
+(hint bytes and pin identical before/after growth; both the newly-inserted
+and the still-empty newly-available records decode correctly),
+`append_rows_respects_max_rows`.
