@@ -1,13 +1,38 @@
 #![warn(missing_docs)]
 //! Benchmark binaries, paper constants, and the CSV report generator.
 //!
-//! Implements the paper's §8 (measured Table 1, Rewind-vs-patch, epoch and
-//! staleness curves, pin policy) and §9 (time travel, incremental, and the
-//! `eth_getBalance` workload) as a set of `clap`-parsed benchmark binaries
-//! that write CSV under `results/`, plus the shared paper-constants module
-//! (`docs/paper-numbers.md`) and the report generator that turns the CSVs
-//! into the paper's tables.
+//! Implements the paper's Sec. 8 (measured Table 1, Rewind-vs-patch, epoch
+//! and staleness curves, pin policy) and Sec. 9 (time travel, incremental,
+//! and the `eth_getBalance` workload) as a set of `clap`-parsed benchmark
+//! binaries that write CSV under `results/`, plus the analytic
+//! paper-constants module (`docs/paper-numbers.md`, ID `N0`) and a report
+//! generator (not yet implemented) that will turn the CSVs into the paper's
+//! tables.
 //!
-//! Planned modules (populated in S6, `autobenches = false` until then):
-//! `configs` (the paper's config matrix, §6); shared bench helpers; the
-//! per-table bench binaries; `report` (CSV → Markdown/LaTeX).
+//! # Module map
+//!
+//! | Module | Contents |
+//! |---|---|
+//! | [`cli`] | [`cli::CommonArgs`], the flags every bench binary shares, and the shared stub body for a not-yet-implemented bench |
+//! | [`configs`] | [`configs::PaperConfig`], the paper's config matrix (`docs/paper-numbers.md`) |
+//! | [`constants`] | Proposition 4.6 / Sec. 9 analytic constants (ID `N0`) |
+//! | [`csv`] | [`csv::CsvSink`], one schema-checked CSV file per bench |
+//! | [`mod@env`] | [`env::RunMeta`], the `git_commit`/`machine` provenance columns |
+//! | [`error`] | [`BenchError`] |
+//! | [`measure`] | [`measure::measure`]/[`measure::Stats`], the warm-up-then-repeat timing harness |
+//! | [`workload`] | seeded synthetic records and change sets |
+//!
+//! Bench targets (`benches/`, `harness = false`) are declared in
+//! `Cargo.toml`; a target not yet implemented is a stub that parses
+//! [`cli::CommonArgs`] and exits `0` (see [`cli::run_stub`]).
+
+pub mod cli;
+pub mod configs;
+pub mod constants;
+pub mod csv;
+pub mod env;
+pub mod error;
+pub mod measure;
+pub mod workload;
+
+pub use error::BenchError;
