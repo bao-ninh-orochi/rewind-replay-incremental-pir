@@ -185,6 +185,28 @@ pub fn full_record_batch<R: Rng + ?Sized>(
         .collect()
 }
 
+/// A log-spaced grid of target supports from `0` to `max_c` inclusive:
+/// `0`, then `num_points` values `round(max_c^(i/(num_points-1)))` for `i`
+/// in `0..num_points` (so the sequence runs from `max_c^0=1` up to
+/// `max_c^1=max_c`), deduplicated and sorted — F2's staleness curve walks
+/// this. `max_c == 0` returns `[0]`; `num_points < 2` is treated as `2`
+/// (degenerate spacing has no meaning below that).
+pub fn log_grid(max_c: usize, num_points: usize) -> Vec<usize> {
+    if max_c == 0 {
+        return vec![0];
+    }
+    let num_points = num_points.max(2);
+    let mut out = vec![0usize];
+    for i in 0..num_points {
+        let frac = i as f64 / (num_points - 1) as f64;
+        let value = (max_c as f64).powf(frac).round() as usize;
+        out.push(value.clamp(1, max_c));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Grows a running support by an exact delta each call, remembering every
 /// `(record, cell)` it has already touched so growth is always monotonic —
 /// a later call never re-touches (and so never fails to add) an
@@ -374,5 +396,19 @@ mod tests {
         assert_eq!(added, 12);
         let (_updates2, added2) = g.grow(&db, layout, 8, 5, Spread::Uniform, &mut rng);
         assert_eq!(added2, 0, "already at capacity, nothing left to add");
+    }
+
+    #[test]
+    fn log_grid_is_bounded_sorted_and_deduplicated() {
+        for max_c in [0usize, 1, 5, 100, 9_292_200] {
+            let grid = log_grid(max_c, 12);
+            assert_eq!(grid[0], 0, "max_c={max_c}");
+            assert_eq!(*grid.last().unwrap(), max_c, "max_c={max_c}");
+            assert!(grid.iter().all(|&c| c <= max_c), "max_c={max_c}: {grid:?}");
+            let mut sorted = grid.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(grid, sorted, "max_c={max_c}: not sorted/deduplicated");
+        }
     }
 }
