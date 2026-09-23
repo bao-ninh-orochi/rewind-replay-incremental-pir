@@ -1,10 +1,12 @@
 # Design
 
-Architecture notes that span or sit above a single crate. This file starts
-with `rrpir-uipir` (S2): the data flow of one batch and one query, where
-`Rewind` runs, and the trust boundaries the crate enforces. Later steps
-(`rrpir-iipir`, `rrpir-timetravel`, `rrpir-keyword`) append their own
-sections.
+Architecture notes that span or sit above a single crate. This file builds
+up the stack one crate at a time: `rrpir-uipir` first (the data flow of one
+batch and one query, where `Rewind` runs, and the trust boundaries the
+crate enforces), then `rrpir-iipir`, `rrpir-timetravel`, and `rrpir-keyword`
+each in their own section, and closes with two cross-cutting views: the
+update stream every layer publishes, and what the server learns end to
+end.
 
 ## Data flow: one batch
 
@@ -200,6 +202,34 @@ work unchanged (Theorem 6.1). Server-side there is no wrapper either: a
 `Server::apply_batch`/`IncServer::apply`'s `StreamItem::Batch` already
 produced.
 
+### Data flow: one as-of query
+
+```
+Client                          Server                    Client (local)
+  |                                |                          |
+  | Query(i): sample s,e; qu=sA+e+Δ·u_row(i)                  |
+  |------------------- qu ------------------------------------|
+  |                                | ans' = qu·D (current, k)  |
+  |<--------------- ServerAnswer(ans', k) -----------------------|
+  | Rewind(qu, F_t̄→k, ans') = qu·D_t̄  (steps 1-3: identical to |
+  | Recover(hint, st, ans) = v = D_t̄[i]  an ordinary query)     |
+  |                                                              |
+  | finish_current: Replay(i, v, F_t̄→k)      = D_k[i]  (step 4, |
+  | finish_as_of(t): F_t̄→t[i] = F_t̄→k[i] - suffix(i, t);        |  "now")
+  |                  Replay(i, v, F_t̄→t)     = D_t[i]  (any t)  |
+```
+
+Steps 1-3 are byte-for-byte the ordinary query above; only step 4 differs,
+and it runs entirely on the client, after the server has already answered
+(`tests/independence.rs::query_independent_of_target_version` — the target
+version cannot leak into `qu`, since it is not chosen until after `qu` was
+sent). `finish_current` and `finish_as_of` both call the same
+`rrpir_uipir::replay` on the same decoded `v`, just with a different delta;
+`suffix(i, t)` is one lookup into the client's `ArchiveIndex`. See
+`docs/time-travel.md` for the archive, Eq. (4), and the proof that this
+equals `Replay(i, v, F_{t̄→t})` without ever storing a value specifically
+for the pin.
+
 Running the time-travel layer over `rrpir-iipir::IncClient` interacts
 with resizing in one way worth stating precisely: `IncClient::apply` on a
 `StreamItem::Resize`/`Grow` changes the inner client's layout (and, for a
@@ -215,3 +245,135 @@ record's value.
 See `docs/time-travel.md` for the archive, the as-of identity, and
 Theorem 6.1 in full; see `tests/over_iipir.rs` for the concrete
 resize/growth-mid-window tests.
+
+## rrpir-keyword (§7, §9): one keyword block, and the as-of keyword query
+
+`rrpir-keyword` runs `d` independent `rrpir-timetravel` instances side by
+side — one per KV-SCF segment, each a `TimeTravelClient<rrpir_uipir::Client<S>>`
+over that segment's buckets as records — sharing one version counter and
+one pin across all `d`. It never touches a segment's LWE internals
+directly: every segment answers, mutates, and archives exactly as
+`rrpir-uipir`/`rrpir-timetravel` already do. This crate adds the key→bucket
+mapping, the live key-value map that is the sole source of truth for key
+membership (the KV-SCF store itself holds only fingerprints and packed
+values), and the whole-block choreography that keeps `d` version counters
+in lockstep.
+
+### Data flow: one keyword block
+
+```
+application              KeywordServer                      KeywordClient
+    |                        |                                    |
+    |--- KeywordOp batch --->|                                    |
+    |                        | pass 1: validate every op against  |
+    |                        | the live key-value map (liveness,  |
+    |                        | value length) -- all-or-nothing     |
+    |                        | pass 2: apply to the map and the    |
+    |                        | KV-SCF store (insert/update/delete, |
+    |                        | possibly relocating along a cuckoo  |
+    |                        | path)                               |
+    |                        | group touched buckets by segment;   |
+    |                        | one whole-record Update per touched |
+    |                        | bucket -> that segment's            |
+    |                        | Server::apply_batch (every segment, |
+    |                        | even with an empty Vec<Update>, so  |
+    |                        | the d version counters never drift) |
+    |                        |----- KeywordItem::Block ----------->| pre-check every segment's
+    |                        |     { version, transcripts }        | expected next version, then
+    |                        |                                      | apply(&item) per segment
+    |                        | (TableFull on an insert: rebuild --  |  (Client::apply_transcript)
+    |                        |  see below -- ships Rebuild instead) |
+```
+
+Every op's precondition (`Insert` iff the key is absent, `Update`/`Delete`
+iff present) is checked in pass 1 against the live map, never against the
+store's own `contain`/`get` — a fingerprint collision must never be
+mistaken for "key present". `KeywordClient::apply`'s pre-check is a cheap,
+read-only rejection of the common out-of-order/duplicate case; it does not
+guarantee the deeper `apply_transcript` calls that follow will all succeed
+(one can still fail, e.g. on a staleness/running-sum overflow), so a
+failure there marks the client desynchronized rather than leaving it
+half-advanced (`KeywordError::ClientDesynchronized`, `tests/desync.rs`).
+
+**Rebuilds poison rather than guess.** When an insert overflows the table,
+`KeywordServer` stages a full rebuild — at twice the buckets, re-hashing
+every live key — entirely in local variables, retrying at the next
+doubling on `TableFull` alone (`MAX_REBUILD_ATTEMPTS = 4`). Any other
+failure, or exhausting every attempt, cannot be fixed by more doubling (the
+noise budget only gets harder as the table grows), so the server commits
+nothing and instead poisons itself (`KeywordError::ServerPoisoned` on every
+later call) rather than serve from a store pass 2 already partially
+mutated. See `docs/keyword.md` for the domination argument that makes the
+filter-term budget check config-only, and `tests/poisoned.rs`/`tests/rebuild.rs`.
+
+### The as-of keyword query
+
+Steps 1-3 of the index-PIR as-of query (above) run once per segment,
+recovering each candidate bucket at the pin; step 4 moves each bucket to
+the target version `t`. The client then scans the `d` recovered buckets'
+`d·z` slots for the key's fingerprint, exactly as an ordinary (non-time-
+travel) keyword scan does at whichever version they were moved to. A
+cuckoo relocation cannot break this: it only ever moves an entry between
+its own key's candidate buckets — fixed for the filter's lifetime — and is
+an ordinary bucket rewrite in the transcript, so at every version since the
+last rebuild the key (if present) is in one of the buckets already
+recovered. A rebuild itself is not a version an as-of query can reach past
+(`KeywordItem::Rebuild`'s buckets are freshly re-hashed): time travel at
+this layer reaches only the versions since the filter's last rebuild
+(paper §7, "Rebuilds"; `docs/keyword.md`).
+
+## The update stream, across layers
+
+Every layer publishes its mutations as an ordered stream a client folds in
+one item at a time, in order, never skipping one:
+
+| Layer | Stream item | Variants | Folded in by |
+|---|---|---|---|
+| `rrpir-uipir` | `Transcript` | (every batch is a mutation; no variants) | `Client::apply_transcript` |
+| `rrpir-uipir` (row growth) | `GrowthEvent { rows }` | — | `Client::grow_rows` |
+| `rrpir-iipir` | `StreamItem<S>` | `Resize { version, public }`, `Grow(GrowthEvent)`, `Batch(Transcript)` | `IncClient::apply` |
+| `rrpir-keyword` | `KeywordItem<S>` | `Rebuild { version, epoch, public }`, `Block { version, transcripts }` | `KeywordClient::apply` |
+
+`rrpir-timetravel` adds no stream item of its own: `TimeTravelClient::apply_transcript`
+takes the same `Transcript` as `rrpir-uipir`, and an IIPIR `StreamItem::Resize`/`Grow`
+is folded through `inner_mut()` directly rather than through the
+time-travel client, because neither ever advances the inner client's
+tracked `version()` (only `StreamItem::Batch` does) — routing them through
+`apply_transcript` would trip its version-desync check instead of applying
+cleanly (`docs/time-travel.md`'s "Over the IIPIR" section).
+
+Every `Resize`/`Rebuild` variant is itself a scheduled pin move (paper
+§6.3): every client that faithfully applies it ends up in identical state
+regardless of what it held the instant before — there is no per-client
+migration logic to get right, but also no "catch up gradually" path. A
+plain `Grow`/row-growth event is gentler: it changes only the layout,
+leaving the hint, the pin, and `F` untouched (Remark 5.3), because
+appending all-zero rows leaves `A·D` unchanged.
+
+## What the server learns, end to end
+
+Restating the paper's own §6.3/§9 leakage statements once, so a reader
+does not have to reassemble them from three files:
+
+- **Base index PIR (`rrpir-lwe`).** The query hides the index under LWE;
+  the server learns nothing about which record a query reads (§3.1's
+  security definition).
+- **Updatable/incremental (`rrpir-uipir`/`rrpir-iipir`).** The server also
+  sees every batch it applies and, only under server-side `Rewind` or a
+  hint download, the client's pin (§4.5) — never which record a query
+  targets.
+- **Time travel (`rrpir-timetravel`).** Additionally, the server sees the
+  time of each query and the version it answered at (always `cur`) —
+  never the target version `t`, whether `t` lies before or after the pin,
+  or how many versions one `history()` call reads (§6.3). A `delete` is a
+  public mutation like any other, so the value stays readable from before
+  its deletion, inside the retention window: the construction offers no
+  erasure.
+- **Keyword layer (`rrpir-keyword`).** The server additionally sees which
+  buckets one block touches (never which key) and, on overflow, that a
+  rebuild happened; a keyword query never reveals which key, or which
+  segment's bucket, satisfied it (§7; `docs/keyword.md`).
+- **`eth_getBalance` (§9, `rrpir-keyword::workload`).** The server sees
+  when a client queries (bounding the block it reads from above) and,
+  only under server-side `Rewind` or a hint download, the client's pin —
+  never the address or the block a query reads.
