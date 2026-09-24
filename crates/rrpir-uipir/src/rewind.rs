@@ -37,7 +37,17 @@
 //! # Complexity
 //!
 //! [`rewind`]: `Θ(|supp F|)` multiply-adds in `Z_q`, plus `O(|supp F|)` to
-//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)`.
+//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)` multiply-adds,
+//! plus one pass over *every* record of `F` to find them — the loop below
+//! skips a non-matching residue with an `O(1)` check rather than an
+//! `O(1)`-to-*reach* one, so its total cost is `O(|supp F ∩ cols(i)|) +
+//! O(records(F))`, not `Θ(|supp F ∩ cols(i)|)` alone (S8 finding F-A3: a
+//! bench that priced this column as "per changed cell" using the op count
+//! this function returns, rather than the total staleness `c`, silently
+//! mixed in that scan cost). Indexing `F` by residue class, so the scan
+//! itself could skip non-matching records instead of visiting and
+//! rejecting them, is a possible future optimization — not implemented
+//! here.
 //!
 //! # Related files
 //!
