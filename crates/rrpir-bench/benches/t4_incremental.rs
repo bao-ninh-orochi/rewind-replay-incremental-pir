@@ -87,7 +87,7 @@ use rrpir_bench::cli::CommonArgs;
 use rrpir_bench::configs::{PaperConfig, SchemeKind, by_name};
 use rrpir_bench::csv::CsvSink;
 use rrpir_bench::env::RunMeta;
-use rrpir_bench::measure::{Stats, measure};
+use rrpir_bench::measure::{Stats, measure_sequential};
 use rrpir_bench::workload::seeded_rng;
 use rrpir_iipir::{IncClient, IncOp, IncServer, ResizeMode, StreamItem};
 use rrpir_lwe::{DEFAULT_KAPPA, LweScheme, index_pir_params};
@@ -200,9 +200,15 @@ fn bump_record(value: &mut [u32], plaintext_bits: u32) {
 /// the server pass applies one pre-built batch per repetition (including
 /// warm-up) to the real, evolving server -- as `t1_staleness_ops`'s
 /// DBMutation phase does; the client pass then folds the resulting
-/// transcripts, in the same order, into the real client. Two independent
-/// timers, so neither measurement includes the other's cost. Returns
-/// `(server_stats, client_stats, entries_per_batch)`.
+/// transcripts, in the same order, into the real client. Both passes use
+/// `measure_sequential`, not the calibrating `measure`: each batch/
+/// transcript is a distinct, pre-built input consumed exactly once (each
+/// batch's own state -- occupancy, shadow values -- differs from every
+/// other's), so calibration's "call `op` an unbounded number of times"
+/// assumption does not hold here; `measure_sequential` makes exactly
+/// `warmup + reps` calls instead, which is what `batches`/`collected` are
+/// sized for. Two independent timers, so neither measurement includes the
+/// other's cost. Returns `(server_stats, client_stats, entries_per_batch)`.
 fn time_batches<S: LweScheme>(
     server: &mut IncServer<S>,
     client: &mut IncClient<S>,
@@ -214,7 +220,7 @@ fn time_batches<S: LweScheme>(
     let mut batches = batches;
     batches.reverse();
     let mut collected: Vec<Transcript> = Vec::with_capacity(batches.len());
-    let server_stats = measure(warmup, reps, || {
+    let server_stats = measure_sequential(warmup, reps, || {
         let batch = batches.pop().expect("pool sized to warmup+reps");
         let outcome = server
             .apply(black_box(&batch), rng)
@@ -237,7 +243,7 @@ fn time_batches<S: LweScheme>(
     });
     let entries_per_batch = collected[0].len();
     let mut collected = collected.into_iter();
-    let client_stats = measure(warmup, reps, || {
+    let client_stats = measure_sequential(warmup, reps, || {
         let trans = collected.next().expect("collected sized to warmup+reps");
         client
             .apply(black_box(&StreamItem::Batch(trans)))
@@ -326,6 +332,11 @@ fn run<S: LweScheme>(
         Some(DEFAULT_KAPPA),
         &mut rng,
     )?;
+    // `records` is fully copied into the store `setup` builds; `shadow`
+    // (below) already tracks every live value this bench itself needs
+    // afterward, so keeping `records` alive too would otherwise idle at the
+    // database's own size for no further use (S8 finding F-A1).
+    drop(records);
     let mut client = IncClient::<S>::new(&public, 0);
     assert_eq!(server.live(), live);
     assert_eq!(server.capacity(), n_records);

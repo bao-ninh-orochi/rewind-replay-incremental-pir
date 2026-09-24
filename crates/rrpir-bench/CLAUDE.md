@@ -9,7 +9,8 @@ Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 `dev-simple`), `cli` (`CommonArgs` + the not-yet-implemented-bench stub
 body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
 `eth_trace` (`parse_trace_comparisons`, the CANS-deployment comparison
-columns of the T6 mainnet trace), `measure` (`measure`/`Stats`),
+columns of the T6 mainnet trace), `measure`
+(`measure`/`measure_batched`/`measure_sequential`/`Stats`),
 `report` (`build_report`, `Table`/`Row`/`CsvSource` — the CSV-to-report
 generator), `staleness_build` (exact-count batch
 construction and incremental support growth — `Spread`, `k_cells_batch`,
@@ -32,14 +33,25 @@ Invariants to keep:
   only to stdout.
 - Timed regions contain only the named operation; setup, data generation, and
   (for a client measurement) the server's answer stay outside the timer.
-  Warm-up then `reps` repetitions (`measure::measure`); report
-  median/mean/min/max/stddev; `std::hint::black_box` inputs and outputs.
-  Measured code stays single-threaded and non-SIMD — a `*_parallel` setup
-  path from `rrpir-lwe` is only ever an untimed preamble, never the timed
-  operation (the one documented exception is `t1_lwe_ops`'s `setup_s`, which
-  is timed but runs exactly once — see that file's module docs).
-  Every client-side bench self-checks one decode per config, outside the
-  timer, and aborts (`assert_eq!`) on mismatch.
+  Warm-up, then a *calibrated* batch of repeatable calls timed together and
+  divided back out (`measure::measure`/`measure_batched`) — calibration
+  grows the batch size until one batch spans at least `measure::MIN_SAMPLE_NS`
+  (10 µs), so a report never quantizes to an exact multiple of the platform
+  timer's own tick (41.67 ns on Apple Silicon; a full run once produced
+  `replay`/small-`c` `rewind` medians that were exact tick multiples,
+  including `0.0`) — or, for an operation that cannot be called an unbounded
+  number of times (it consumes a pre-built sequence or advances state
+  irreversibly), exactly `warmup+reps` individual calls via
+  `measure::measure_sequential` instead. Either way: report
+  median/mean/min/max/stddev; `std::hint::black_box` inputs and outputs (and,
+  for a mutate-in-place scratch buffer whose timed op's return value does
+  not itself depend on the buffer's contents, the buffer too — see
+  `measure`'s own module docs). Measured code stays single-threaded and
+  non-SIMD — a `*_parallel` setup path from `rrpir-lwe` is only ever an
+  untimed preamble, never the timed operation (the one documented exception
+  is `t1_lwe_ops`'s `setup_s`, which is timed but runs exactly once — see
+  that file's module docs). Every client-side bench self-checks one decode
+  per config, outside the timer, and aborts (`assert_eq!`) on mismatch.
 - No `unsafe`. In particular, never call `std::env::set_var`/`remove_var`
   (they are `unsafe fn` on this toolchain and forbidden by
   `unsafe_code = "forbid"` besides) — a module that reads an env var
