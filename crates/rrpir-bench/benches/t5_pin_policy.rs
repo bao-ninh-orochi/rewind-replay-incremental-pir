@@ -20,7 +20,12 @@
 //! `plaintext_bits`, `rows`, `cols`, `records_per_row`) -- only `lwe_dim`
 //! is meaningful.
 //!
-//! `--q-max` bounds how many queries each trace contains. Its default
+//! `--q-max` bounds how many queries each trace contains (for
+//! `rare-queries`, how many *batches*: that trace fixes the horizon and
+//! queries once every `RARE_BATCHES_BETWEEN` batches). The CSV reports the
+//! first pin move both as an event index (`first_move_at`) and as a query
+//! count (`first_move_query`, the unit §8.2's "never before `n`" / "about
+//! `2n`" claims use). Its default
 //! depends on the config name: a `dev-*` name (as `scripts/smoke.sh` always
 //! passes) gets a small `64`, so the smoke run stays fast even though `n`
 //! itself is the real deployed dimension (1566/1275, not a toy value);
@@ -48,13 +53,16 @@ use rrpir_uipir::{BeforeEachQuery, BreakEven, EveryBatch, Never};
 /// A hot set of this many cells for the `hot-set-returning` trace -- small
 /// enough that repeated writes to it collide and cancel often.
 const HOT_SET_SIZE: u32 = 8;
-/// Batches between queries for the `rare-queries` trace -- large enough
-/// that a client querying this trace is genuinely a rare-query client, but
-/// small enough that the trace (and hence the O(T^2) offline-optimum DP)
-/// stays tractable at `q_max = 4n`: `rare-queries`'s total event count is
-/// `q * (RARE_BATCHES_BETWEEN + 1)`, the largest multiplier of any trace
-/// this bench builds.
-const RARE_BATCHES_BETWEEN: usize = 4;
+/// Batches between queries for the `rare-queries` trace. That trace holds
+/// the *horizon* fixed at `q_max` batches (the same number of batches the
+/// query-per-batch traces have) and places one query every
+/// `RARE_BATCHES_BETWEEN` of them, so a rare client makes `q_max/16`
+/// queries -- at `q_max = 4n`, only `n/4`, far below the ~`2n` queries the
+/// break-even rule needs on a non-returning stream (§8.2: it "hardly ever
+/// fires for a client that queries rarely"). Its event count is about
+/// `q_max * (1 + 1/16)`, so the `O(T^2)` offline-optimum DP stays as cheap
+/// as for the other traces.
+const RARE_BATCHES_BETWEEN: usize = 16;
 
 #[derive(Parser)]
 #[command(about = "T5: the pin-policy comparison against the offline optimum (Sec. 8.2).")]
@@ -148,7 +156,7 @@ const HEADER: &[&str] = &[
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
     "git_commit", "machine",
     "trace", "policy", "q_max",
-    "queries", "first_move_at", "moves",
+    "queries", "first_move_at", "first_move_query", "moves",
     "total_cost", "maintain_ops", "rewind_ops", "patch_ops",
     "opt_cost", "ratio",
 ];
@@ -208,6 +216,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 result
                     .first_move_at
                     .map(|b| b.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                result
+                    .first_move_query
+                    .map(|q| q.to_string())
                     .unwrap_or_else(|| "none".to_string()),
                 result.pin_moves.to_string(),
                 result.total_cost.to_string(),

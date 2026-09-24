@@ -138,11 +138,17 @@ pub fn hot_set_returning(q: usize, hot_size: u32, seed: u64) -> Trace {
     Trace { events }
 }
 
-/// `rare_queries`: `batches_between` (each 1-3 new cells) land between
-/// every pair of the `q` queries — a client that queries rarely (§8.2:
-/// "hardly ever fires for a client that queries rarely").
-pub fn rare_queries(q: usize, batches_between: usize, seed: u64) -> Trace {
+/// `rare_queries`: over a fixed horizon of `horizon` batches (each 1-3 new
+/// cells), one query after every `batches_between` of them -- the same
+/// stream of changes as the query-per-batch traces, seen by a client that
+/// queries `batches_between` times less often (§8.2: the rule "hardly ever
+/// fires for a client that queries rarely"). The horizon, not the query
+/// count, is held fixed: the break-even rule counts rent per query, so a
+/// rare client reaches its firing point (about `2n` queries on a
+/// non-returning stream) only after `batches_between` times as long.
+pub fn rare_queries(horizon: usize, batches_between: usize, seed: u64) -> Trace {
     let batches_between = batches_between.max(1);
+    let q = horizon / batches_between;
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let mut events = Vec::with_capacity(q * (batches_between + 1));
     let mut next_cell = 0u32;
@@ -177,6 +183,10 @@ pub struct SimResult {
     /// Boundary index (1-indexed, i.e. "after this many events") of the
     /// first move, or `None` if the policy never moved.
     pub first_move_at: Option<usize>,
+    /// Number of queries seen when the first move happened (the query's
+    /// own ordinal if it moved at a query), or `None` if it never moved --
+    /// the unit §8.2 states its "never before `n`" / "about `2n`" claims in.
+    pub first_move_query: Option<u32>,
     /// Number of `Query` events in the trace.
     pub queries: u32,
 }
@@ -197,6 +207,7 @@ struct SimState {
     total_cost: u64,
     pin_moves: u32,
     first_move_at: Option<usize>,
+    first_move_query: Option<u32>,
 }
 
 impl SimState {
@@ -210,6 +221,7 @@ impl SimState {
             total_cost: 0,
             pin_moves: 0,
             first_move_at: None,
+            first_move_query: None,
         }
     }
 
@@ -235,7 +247,7 @@ impl SimState {
 
     /// Move the pin: pay `n·|supp F|`, fold `since_pin` into `state_at_pin`,
     /// reset `F`.
-    fn move_pin(&mut self, boundary: usize, n: u32, policy: &mut impl PinPolicy) {
+    fn move_pin(&mut self, boundary: usize, queries: u32, n: u32, policy: &mut impl PinPolicy) {
         let support = self.changed.len() as u64;
         let patch_cost = u64::from(n) * support;
         self.total_cost += patch_cost;
@@ -249,6 +261,7 @@ impl SimState {
         policy.pin_moved();
         self.pin_moves += 1;
         self.first_move_at.get_or_insert(boundary);
+        self.first_move_query.get_or_insert(queries);
     }
 }
 
@@ -280,21 +293,21 @@ pub fn simulate_policy(trace: &Trace, n: u32, policy: &mut impl PinPolicy) -> Si
                     st.public_staleness(n),
                 );
                 if decision == Decision::MovePin {
-                    st.move_pin(boundary, n, policy);
+                    st.move_pin(boundary, queries, n, policy);
                 }
             }
             TraceEvent::Query => {
                 queries += 1;
                 let before = policy.observe(PolicyEvent::BeforeQuery, st.public_staleness(n));
                 if before == Decision::MovePin {
-                    st.move_pin(boundary, n, policy);
+                    st.move_pin(boundary, queries, n, policy);
                 }
                 let rent = st.changed.len() as u64;
                 st.total_cost += rent;
                 st.counts.rewind += rent;
                 let after = policy.observe(PolicyEvent::AfterQuery, st.public_staleness(n));
                 if after == Decision::MovePin {
-                    st.move_pin(boundary, n, policy);
+                    st.move_pin(boundary, queries, n, policy);
                 }
             }
         }
@@ -305,6 +318,7 @@ pub fn simulate_policy(trace: &Trace, n: u32, policy: &mut impl PinPolicy) -> Si
         counts: st.counts,
         pin_moves: st.pin_moves,
         first_move_at: st.first_move_at,
+        first_move_query: st.first_move_query,
         queries,
     }
 }
@@ -539,6 +553,33 @@ mod tests {
         assert_eq!(one_new_cell_per_query(5).events.len(), 10);
         assert_eq!(random_non_returning(5, 1).events.len(), 10);
         assert_eq!(hot_set_returning(5, 3, 1).events.len(), 10);
-        assert_eq!(rare_queries(5, 3, 1).events.len(), 20);
+        // Horizon 12 batches, one query every 3: 4 queries, 16 events.
+        assert_eq!(rare_queries(12, 3, 1).events.len(), 16);
+    }
+
+    /// `first_move_query` counts queries, `first_move_at` events: with one
+    /// new cell before every query, the break-even rule first fires at
+    /// query `2n-1` (rent `q(q+1)/2` reaches price `n*q`), which is event
+    /// `2(2n-1)` of the interleaved trace.
+    #[test]
+    fn first_move_is_reported_in_queries_and_in_events() {
+        let n = 5u32;
+        let trace = one_new_cell_per_query(40);
+        let result = simulate_policy(&trace, n, &mut BreakEven::new());
+        assert_eq!(result.first_move_query, Some(2 * n - 1));
+        assert_eq!(result.first_move_at, Some(2 * (2 * n as usize - 1)));
+    }
+
+    /// On the same change stream, a client querying 16x less often never
+    /// reaches the break-even point within a horizon of `4n` batches (it
+    /// makes only `n/4` queries, far fewer than the ~`2n` the rule needs).
+    #[test]
+    fn rare_queries_hardly_ever_fire_within_the_horizon() {
+        let n = 64u32;
+        let trace = rare_queries(4 * n as usize, 16, 7);
+        let result = simulate_policy(&trace, n, &mut BreakEven::new());
+        assert_eq!(result.queries, n / 4);
+        assert_eq!(result.pin_moves, 0);
+        assert_eq!(result.first_move_query, None);
     }
 }

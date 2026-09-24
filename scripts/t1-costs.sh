@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Measure Table 1 (paper Sec. 8.1, ID T1): both the base-scheme costs
 # (t1_lwe_ops -- Setup/Query/Answer/Recover) and the staleness-update costs
-# (t1_staleness_ops -- DBMutation/Rewind/Replay/patch; not yet implemented,
-# see docs/paper-numbers.md), both LWE backends.
+# (t1_staleness_ops -- DBMutation/StalenessUpdate/Rewind/Replay/patch), both
+# LWE backends.
 #
 # Default: every non-dev paper config in
 # crates/rrpir-bench/src/configs.rs's registry (frodo-16, frodo-18,

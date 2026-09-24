@@ -24,9 +24,11 @@
 //! fixed slot range (occupancy-neutral); `delete` consumes a disjoint,
 //! single-use-per-repetition slot range. At `frodo-16`'s 90% fill, the
 //! free 10% is *smaller* than `(warmup+reps)*tau` at the CLI defaults, so
-//! `insert`'s actual repetition count is clamped to what the real free
-//! capacity allows -- its `reps`/`warmup` columns report the clamped,
-//! honest counts. Every batch of every kind asserts it produced no
+//! `insert`'s batches shrink to `insert_tau = min(tau, free/(warmup+reps))`
+//! ops each (its row's `tau` column records `insert_tau`; costs are per
+//! op), keeping the full repetition count; only if even that cannot fit is
+//! the repetition count clamped, and the row's `reps`/`warmup` columns
+//! report the clamped, honest counts. Every batch of every kind asserts it produced no
 //! resize/grow (a hard check, not `debug_assert!`): a silently-resized
 //! "no resize" measurement would be wrong, not merely imprecise.
 //!
@@ -275,7 +277,7 @@ fn run<S: LweScheme>(
     let warmup = common.warmup;
     let reps = common.reps;
 
-    let common_prefix = |reps_used: u32, warmup_used: u32| -> Vec<String> {
+    let common_prefix = |reps_used: u32, warmup_used: u32, tau_used: u32| -> Vec<String> {
         vec![
             "t4_incremental".to_string(),
             cfg.name.to_string(),
@@ -293,7 +295,7 @@ fn run<S: LweScheme>(
             meta.machine.clone(),
             reps_used.to_string(),
             warmup_used.to_string(),
-            tau.to_string(),
+            tau_used.to_string(),
         ]
     };
 
@@ -344,16 +346,22 @@ fn run<S: LweScheme>(
     let total_wanted = (warmup + reps) as usize;
 
     // insert: consumes genuinely-free slots [live, N) via the allocator's
-    // own order; clamp the rep count to what free capacity allows so this
-    // can never silently resize (module docs).
-    let cap_batches = ((free as usize) / (tau as usize)).max(1);
+    // own order, so the batches must fit the free 10% without a resize.
+    // Rather than cut the repetition count (which left `frodo-16` with 4
+    // timed reps at the default `tau`), each insert batch shrinks to
+    // `insert_tau <= tau` ops so that `warmup + reps` of them fit; the
+    // cost is reported per op, and the row records `insert_tau`. Only if
+    // even one op per batch cannot give `warmup + reps` batches is the
+    // repetition count clamped (module docs).
+    let insert_tau = tau.min(((free as usize) / total_wanted).max(1) as u32);
+    let cap_batches = ((free as usize) / (insert_tau as usize)).max(1);
     let insert_total = total_wanted.min(cap_batches);
     let insert_warmup = (warmup as usize).min(insert_total.saturating_sub(1));
     let insert_reps = (insert_total - insert_warmup).max(1);
     let insert_total = insert_warmup + insert_reps;
     let insert_batches: Vec<Vec<IncOp>> = (0..insert_total)
         .map(|_| {
-            (0..tau)
+            (0..insert_tau)
                 .map(|_| IncOp::Insert {
                     value: nonzero_record(&mut rng, w, plaintext_bits),
                 })
@@ -377,24 +385,27 @@ fn run<S: LweScheme>(
         insert_reps as u32,
         &mut rng,
     );
-    let insert_entries_per_op = insert_entries / tau as usize;
+    let insert_entries_per_op = insert_entries / insert_tau as usize;
     assert_eq!(
         insert_entries_per_op, w as usize,
         "insert entries-per-op must equal w exactly"
     );
 
+    // Op-kind rows are written only after the op-kind self-check (below)
+    // passes, so an abort never leaves rows in the append-only CSV.
+    let mut op_rows: Vec<Vec<String>> = Vec::with_capacity(3);
     {
-        let mut row = common_prefix(insert_reps as u32, insert_warmup as u32);
+        let mut row = common_prefix(insert_reps as u32, insert_warmup as u32, insert_tau);
         row.push("op-kind".to_string());
         row.push("insert".to_string());
         row.push(insert_entries_per_op.to_string());
         row.push(live.to_string());
         row.push(n_records.to_string());
-        row.extend(stats_fields_divided(&insert_server, f64::from(tau)));
+        row.extend(stats_fields_divided(&insert_server, f64::from(insert_tau)));
         row.extend(stats_fields_divided(&insert_client, insert_entries as f64));
         row.extend(blanks(9)); // resize
         row.extend(blanks(8)); // append-rows
-        sink.row(&row)?;
+        op_rows.push(row);
     }
 
     // update: a fixed block [0, tau) -- occupancy-neutral, so no distinct-
@@ -428,7 +439,7 @@ fn run<S: LweScheme>(
     );
 
     {
-        let mut row = common_prefix(reps, warmup);
+        let mut row = common_prefix(reps, warmup, tau);
         row.push("op-kind".to_string());
         row.push("update".to_string());
         row.push(update_entries_per_op.to_string());
@@ -438,7 +449,7 @@ fn run<S: LweScheme>(
         row.extend(stats_fields_divided(&update_client, update_entries as f64));
         row.extend(blanks(9));
         row.extend(blanks(8));
-        sink.row(&row)?;
+        op_rows.push(row);
     }
 
     // delete: a disjoint reserved block [live - total*tau, live), one
@@ -472,7 +483,7 @@ fn run<S: LweScheme>(
     );
 
     {
-        let mut row = common_prefix(delete_reps as u32, delete_warmup as u32);
+        let mut row = common_prefix(delete_reps as u32, delete_warmup as u32, tau);
         row.push("op-kind".to_string());
         row.push("delete".to_string());
         row.push(delete_entries_per_op.to_string());
@@ -482,7 +493,7 @@ fn run<S: LweScheme>(
         row.extend(stats_fields_divided(&delete_client, delete_entries as f64));
         row.extend(blanks(9));
         row.extend(blanks(8));
-        sink.row(&row)?;
+        op_rows.push(row);
     }
 
     // Self-check: one untouched original record (a live slot between
@@ -514,6 +525,9 @@ fn run<S: LweScheme>(
             cfg.name,
             S::NAME
         );
+    }
+    for row in &op_rows {
+        sink.row(row)?;
     }
 
     println!(
@@ -624,7 +638,7 @@ fn run<S: LweScheme>(
     let amortized_ratio = amortized_madds_per_insert / nw;
 
     {
-        let mut row = common_prefix(1, 0);
+        let mut row = common_prefix(1, 0, tau);
         row.push("resize".to_string());
         row.extend(blanks(4)); // op-kind identity columns
         row.extend(blanks(10)); // op-kind stats (5+5)
@@ -763,7 +777,7 @@ fn run<S: LweScheme>(
     }
 
     {
-        let mut row = common_prefix(1, 0);
+        let mut row = common_prefix(1, 0, tau);
         row.push("append-rows".to_string());
         row.extend(blanks(4));
         row.extend(blanks(10));

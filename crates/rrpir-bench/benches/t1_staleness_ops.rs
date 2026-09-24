@@ -18,10 +18,14 @@
 //! measured with the usual warm-up-then-reps discipline, one pre-built
 //! batch applied to the (progressively mutated) server per repetition --
 //! unlike `t1_lwe_ops`'s `setup_s`, `apply_batch` is cheap enough to repeat
-//! meaningfully, so it gets no single-sample exception. `StalenessUpdate`,
-//! `encode`, and `decode` are each timed the same way, on one representative
-//! applied transcript (every batch is the same kind/size by construction,
-//! so any one of them stands in for the rest).
+//! meaningfully, so it gets no single-sample exception. `encode` and
+//! `decode` are each timed the same way, on one representative applied
+//! transcript (every batch is the same kind/size by construction, so any
+//! one of them stands in for the rest). `StalenessUpdate` is timed folding
+//! one further real batch's transcript into a *populated* `F` -- the one a
+//! client holds after every batch of the phase (its support is recorded in
+//! `staleness_apply_into_support`) -- never into an empty `F`, which would
+//! price only inserts into a fresh hash map.
 //!
 //! **Phase B (vs. staleness `c`).** The fixed grid `{10^2, 10^3, 10^4, 10^5,
 //! 10^6}` (clamped to `N̂*w`, deduplicated after clamping), for both change
@@ -191,7 +195,7 @@ const HEADER: &[&str] = &[
     "encode_median_ns", "encode_mean_ns", "encode_min_ns", "encode_max_ns", "encode_stddev_ns",
     "decode_median_ns", "decode_mean_ns", "decode_min_ns", "decode_max_ns", "decode_stddev_ns",
     "staleness_apply_median_ns", "staleness_apply_mean_ns", "staleness_apply_min_ns",
-    "staleness_apply_max_ns", "staleness_apply_stddev_ns",
+    "staleness_apply_max_ns", "staleness_apply_stddev_ns", "staleness_apply_into_support",
     // Phase B (empty for a Phase A row):
     "spread", "c",
     "rewind_full_median_ns", "rewind_full_mean_ns", "rewind_full_min_ns", "rewind_full_max_ns",
@@ -386,10 +390,43 @@ fn run<S: LweScheme>(
 
         let apply_batch_stats = Stats::from_samples(&apply_batch_samples);
         let entries_per_op = (entries_total as f64 / reps as f64) / num_ops as f64;
-        // codec/fixed-width/encode/decode/staleness_apply below all read
-        // the *last* applied transcript -- every batch is the same
-        // kind/size by construction, so any one of them is representative.
+        // codec/fixed-width/encode/decode below read the *last* applied
+        // transcript -- every batch is the same kind/size by construction,
+        // so any one of them is representative.
         let entries = trans.len();
+
+        // StalenessUpdate is timed into a *populated* `F` -- the one
+        // `check_client` holds after every batch above -- never into an
+        // empty one, which would price only hash-map inserts into a fresh
+        // table: a real client folds each batch into an `F` that already
+        // holds everything since its pin. The folded transcript is one more
+        // real batch of the same kind (built against `scratch`, which
+        // mirrors the server), so every resulting sum is a true `D_k -
+        // D_pin` entry and stays in `(-p,p)` by construction.
+        let next_batch = match kind {
+            UpdateKind::FullRecord => full_record_batch(
+                &scratch,
+                layout,
+                config.plaintext_bits(),
+                num_ops,
+                Spread::Uniform,
+                &mut rng,
+            ),
+            UpdateKind::KCells => k_cells_batch(
+                &scratch,
+                layout,
+                config.plaintext_bits(),
+                num_ops,
+                k_cells,
+                Spread::Uniform,
+                &mut rng,
+            ),
+        };
+        let next_trans = server.apply_batch(&next_batch)?;
+        drop(next_batch);
+        let populated = check_client.staleness().clone();
+        let populated_support = populated.support();
+        let next_entries = next_trans.len();
 
         let codec_bytes = encode(&trans).len();
         let fixed_width_bits = entry_bits(
@@ -412,12 +449,17 @@ fn run<S: LweScheme>(
         // dropping a populated `Staleness` here is real (non-trivial) work,
         // and doing it inside the closure's body would time that drop
         // alongside `apply` itself.
-        let staleness_apply_stats = measure(warmup, reps, || {
-            let mut f = Staleness::new();
-            f.apply(black_box(&trans), black_box(&bounds))
-                .expect("apply of a transcript this server just produced cannot fail");
-            f
-        });
+        let staleness_apply_stats = measure_batched(
+            warmup,
+            reps,
+            || populated.clone(),
+            |mut f| {
+                f.apply(black_box(&next_trans), black_box(&bounds))
+                    .expect("apply of a transcript this server just produced cannot fail");
+                f
+            },
+        );
+        drop(populated);
 
         let mut row = common_prefix::<S>(cfg, config, layout, common, &meta, tau, k_cells);
         row.push(kind.name().to_string());
@@ -438,8 +480,9 @@ fn run<S: LweScheme>(
         );
         row.extend(
             stats_fields(&staleness_apply_stats)
-                .map(|s| (s.parse::<f64>().unwrap() / entries.max(1) as f64).to_string()),
+                .map(|s| (s.parse::<f64>().unwrap() / next_entries.max(1) as f64).to_string()),
         );
+        row.push(populated_support.to_string());
         // Phase B columns: not applicable.
         row.push(String::new()); // spread
         row.push(String::new()); // c
@@ -487,6 +530,10 @@ fn run<S: LweScheme>(
         let mut growth_transcripts: Vec<rrpir_uipir::Transcript> = Vec::new();
         let mut service_hint: Hint = base.hint.clone();
         let mut last_c = 0usize;
+        // Rows are written only after this spread's end-to-end self-check
+        // (below) passes, so an abort never leaves rows in the append-only
+        // CSV.
+        let mut spread_rows: Vec<Vec<String>> = Vec::new();
 
         for &c_target in &grid {
             let delta = c_target.saturating_sub(growth.touched_len());
@@ -505,6 +552,10 @@ fn run<S: LweScheme>(
                 continue;
             }
             let trans = server.apply_batch(&updates)?;
+            // Dead from here on: at `simple-20`, `c=10^6` this is ~600K full
+            // record copies (~2.5 GB) that would otherwise stay alive through
+            // every timed measurement of this grid point.
+            drop(updates);
             let c = growth.touched_len();
             last_c = c;
 
@@ -721,6 +772,7 @@ fn run<S: LweScheme>(
             row.extend(na5()); // encode
             row.extend(na5()); // decode
             row.extend(na5()); // staleness_apply
+            row.push(String::new()); // staleness_apply_into_support
             row.push(
                 (if spread == Spread::Uniform {
                     "uniform"
@@ -747,7 +799,7 @@ fn run<S: LweScheme>(
             row.push((patch_stats.median_ns / c as f64).to_string());
             row.push(service_patch_ns_per_cell.to_string());
             row.push(repair_ns_per_cell_per_pair.to_string());
-            sink.row(&row)?;
+            spread_rows.push(row);
         }
 
         // Self-check: at the largest achieved c, the full pipeline
@@ -774,6 +826,9 @@ fn run<S: LweScheme>(
             cfg.name,
             S::NAME
         );
+        for row in &spread_rows {
+            sink.row(row)?;
+        }
 
         println!(
             "t1_staleness_ops {}/{} phase B spread={spread:?}: {} grid points, max c={last_c} (ell={ell})",
