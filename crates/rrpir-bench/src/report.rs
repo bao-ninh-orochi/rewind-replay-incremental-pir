@@ -629,9 +629,17 @@ fn derive_t2(staleness: &Table) -> Table {
 }
 
 const T2_NOTE: &str = "Derived from `t1_staleness_ops.csv` (no CSV of its own). \"patch/Rewind\" \
-is the paper's `n` vs. `1` per-cell price ratio (§2.3, §4.5); *restricted* is the client's real, \
-shipped Rewind path (`Client::finish`), *full* is shown alongside for context. `patch_ns_per_cell` \
-and both Rewind columns are priced per the same denominator — the staleness `c` (changed cells \
+is the paper's `n` vs. `1` per-cell price ratio (§2.3, §4.5). The paper counts multiply-adds; \
+this measures wall-clock, which also reflects memory access. Since the hint went column-major \
+(#16), the patch's `n` multiply-adds per changed cell are one contiguous, vectorizable axpy, \
+while full Rewind's one multiply-add per cell is a scattered access, so *full*'s measured ratio \
+is expected below `n` (and its `Q*` below `n−1`). *restricted* can land above `n` when `ℓ>1` \
+(SimplePIR): it multiplies only the entries of `F` in `cols(i)` (about `1/ℓ` of them) and skips \
+the other records whole, so its cost per changed cell can fall far below one multiply-add — the \
+paper's \"at most `c`\" is an upper bound. *restricted* is the client's \
+real, shipped Rewind path (`Client::finish`), *full* is shown alongside for context. \
+`patch_ns_per_cell` and both Rewind columns are priced per the same denominator — the staleness \
+`c` (changed cells \
 of `F`) at that row, never a per-operation count — so each ratio is genuinely patch time / \
 Rewind time for the *same* `F` (an earlier bug priced restricted Rewind per the op count it \
 returns instead, an incomparable denominator once that count stopped tracking `c`; see \

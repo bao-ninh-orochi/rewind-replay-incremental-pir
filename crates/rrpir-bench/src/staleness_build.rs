@@ -20,9 +20,10 @@
 //!
 //! [`Spread`] names the two shapes the plan's fairness note calls for:
 //! `Uniform` scatters changed cells across records and, within a record,
-//! across cell positions — the worst case for `rrpir_lwe`'s `TouchedRuns`
-//! patch coalescing; `Records` rewrites whole, contiguous records in index
-//! order — the best case (SimplePIR's shared rows put adjacent records'
+//! across cell positions, so a batch touches many separate columns of
+//! `rrpir_lwe`'s (column-major, S9/#16) hint with no locality between them;
+//! `Records` rewrites whole, contiguous records in index order, which keeps
+//! touched columns adjacent (SimplePIR's shared rows put adjacent records'
 //! columns next to each other). [`k_cells_batch`]/[`full_record_batch`]
 //! build one self-contained batch (T1's per-op section, F1's per-batch
 //! updates); [`GrowingStaleness`] instead grows a *running* support by an
@@ -49,10 +50,11 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spread {
     /// Scattered across records and, within a record, across cell
-    /// positions — worst case for run-coalescing.
+    /// positions — touches many separate columns of the hint, with no
+    /// locality between them.
     Uniform,
-    /// Whole, contiguous records in index order — best case for
-    /// run-coalescing.
+    /// Whole, contiguous records in index order — keeps touched columns of
+    /// the hint adjacent.
     Records,
 }
 
@@ -120,7 +122,7 @@ fn pick_records<R: Rng + ?Sized>(
 /// (clamped to `w`) of a distinct record read from `db`'s current state.
 /// `spread` governs both which records are touched and, for `Uniform`,
 /// which `k` cell positions within each are chosen (for `Records`, the
-/// first `k` cell positions — contiguous, the best case for coalescing).
+/// first `k` cell positions — see [`Spread`]).
 ///
 /// # Constraints
 ///
