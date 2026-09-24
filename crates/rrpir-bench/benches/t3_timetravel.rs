@@ -33,8 +33,10 @@
 //! ordinary non-time-travel cost), measured once per phase and copied into
 //! every row of it, and `as_of_extra_ns`, the median-to-median difference
 //! (the plan's own wording) -- at `t=k` this is the same call twice, so it
-//! should read approximately zero, which is itself a check that the
-//! efficiency clause holds.
+//! should read approximately zero. Since that difference of two noisy
+//! medians can come out negative, the as-of step itself (Fig. 5, step 4:
+//! the archive lookup plus `Replay`, `TimeTravelClient::replay_to`) is also
+//! timed directly on the record's value at the pin, as `as_of_step_*`.
 //!
 //! Archive instrumentation (`archive_points`, `archive_point_payload_bytes`,
 //! `archive_encoded_bytes_per_version`, `fixed_width_bytes_per_version`,
@@ -95,10 +97,12 @@ use rrpir_uipir::{Client, Server, Transcript, TranscriptBounds};
 use std::collections::HashMap;
 use std::hint::black_box;
 
-/// Window sizes swept for every config (the plan's own values). Cost here
-/// is driven by `W`/`w`, not `N`, so `dev-*` configs need no override
-/// (unlike `f1_epoch`'s `Q_VALUES_DEV`).
-const WINDOWS: &[u32] = &[64, 256, 1024];
+/// Window sizes swept for every config (the plan's three values plus 4096,
+/// the longest window this bench's memory budget comfortably holds: `W`
+/// transcripts of `tau*k` entries, indexed twice). Cost here is driven by
+/// `W`/`w`, not `N`, so `dev-*` configs need no override (unlike
+/// `f1_epoch`'s `Q_VALUES_DEV`).
+const WINDOWS: &[u32] = &[64, 256, 1024, 4096];
 
 #[derive(Parser)]
 #[command(
@@ -128,6 +132,8 @@ const HEADER: &[&str] = &[
     "finish_current_median_ns", "finish_current_mean_ns", "finish_current_min_ns",
     "finish_current_max_ns", "finish_current_stddev_ns",
     "as_of_extra_ns",
+    "as_of_step_median_ns", "as_of_step_mean_ns", "as_of_step_min_ns",
+    "as_of_step_max_ns", "as_of_step_stddev_ns",
     "server_answer_median_ns", "server_answer_mean_ns", "server_answer_min_ns",
     "server_answer_max_ns", "server_answer_stddev_ns",
     "query_bytes", "answer_bytes",
@@ -424,7 +430,10 @@ fn run<S: LweScheme>(
             ]
         };
 
-        // Phase "initial": tt_a, pin 0.
+        // Phase "initial": tt_a, pin 0. `v_pin_a` (the record at the pin,
+        // Fig. 5 steps 1-3) is computed once, untimed, so the as-of step
+        // alone (`replay_to`, step 4) can be timed directly.
+        let v_pin_a = tt_a.inner().read_at_pin(&p, &a)?;
         let finish_current_a = measure(warmup, reps, || {
             tt_a.finish_current(black_box(&p), black_box(&a))
                 .expect("finish_current at a self-checked config cannot fail")
@@ -449,6 +458,17 @@ fn run<S: LweScheme>(
                     .expect("finish_as_of at a self-checked config cannot fail")
             });
             let as_of_extra_ns = finish_as_of_stats.median_ns - finish_current_a.median_ns;
+            assert_eq!(
+                tt_a.replay_to(index, &v_pin_a, t)?,
+                history_ref[t as usize],
+                "{}/{}: window={window} phase=initial target={label} replay_to mismatch",
+                cfg.name,
+                S::NAME
+            );
+            let as_of_step_stats = measure(warmup, reps, || {
+                tt_a.replay_to(index, black_box(&v_pin_a), t)
+                    .expect("replay_to at a self-checked config cannot fail")
+            });
 
             let mut row = common_prefix();
             row.push(window.to_string());
@@ -460,6 +480,7 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&finish_as_of_stats));
             row.extend(stats_fields(&finish_current_a));
             row.push(as_of_extra_ns.to_string());
+            row.extend(stats_fields(&as_of_step_stats));
             row.extend(stats_fields(&cfg_const.server_answer));
             row.push(cfg_const.query_bytes.to_string());
             row.push(cfg_const.answer_bytes.to_string());
@@ -474,6 +495,7 @@ fn run<S: LweScheme>(
         }
 
         // Phase "moved": tt_b, pin k-W/2 -- both sides of the new pin.
+        let v_pin_b = tt_b.inner().read_at_pin(&p, &a)?;
         let finish_current_b = measure(warmup, reps, || {
             tt_b.finish_current(black_box(&p), black_box(&a))
                 .expect("finish_current at a self-checked config cannot fail")
@@ -493,6 +515,17 @@ fn run<S: LweScheme>(
                     .expect("finish_as_of at a self-checked config cannot fail")
             });
             let as_of_extra_ns = finish_as_of_stats.median_ns - finish_current_b.median_ns;
+            assert_eq!(
+                tt_b.replay_to(index, &v_pin_b, t)?,
+                history_ref[t as usize],
+                "{}/{}: window={window} phase=moved target={label} replay_to mismatch",
+                cfg.name,
+                S::NAME
+            );
+            let as_of_step_stats = measure(warmup, reps, || {
+                tt_b.replay_to(index, black_box(&v_pin_b), t)
+                    .expect("replay_to at a self-checked config cannot fail")
+            });
 
             let mut row = common_prefix();
             row.push(window.to_string());
@@ -504,6 +537,7 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&finish_as_of_stats));
             row.extend(stats_fields(&finish_current_b));
             row.push(as_of_extra_ns.to_string());
+            row.extend(stats_fields(&as_of_step_stats));
             row.extend(stats_fields(&cfg_const.server_answer));
             row.push(cfg_const.query_bytes.to_string());
             row.push(cfg_const.answer_bytes.to_string());

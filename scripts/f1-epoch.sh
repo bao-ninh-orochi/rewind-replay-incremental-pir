@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Measure client work over an epoch vs queries per epoch (paper Sec. 4.5,
-# 8.2, ID F1): patch-every-batch, deferred patch, Rewind with a fixed pin,
-# and Rewind with the break-even rule, at Q in {1,4,16,64,256,1024}.
+# Measure client work over an epoch vs queries per epoch (paper Sec. 2.3,
+# 4.5, 8.2, ID F1): patch-every-batch, deferred patch, Rewind with a fixed
+# pin, and Rewind with the break-even rule, for two workloads (uniform, and
+# a hot set whose cells change repeatedly), at Q in {1,4,16,64,256,1024}
+# plus n-1, 2n, 4n (n = the config's LWE dimension).
 #
 # Default: the plan's own two configs, frodo-16 and simple-18 -- narrow with
 # --config for a single one, including a dev-* config for a fast check.
-# Q=1024 at a paper config is the expensive tail (crates/rrpir-bench's
-# f1_epoch.rs module docs explain why: it pays a real Answer, Theta(N-hat*w),
-# once per query, per repetition, per strategy) and can take several
-# minutes; dev-frodo/dev-simple finish in well under a second.
+# Each (workload, Q)'s queries and answers are computed once (untimed) and
+# replayed by every strategy (crates/rrpir-bench's f1_epoch.rs module
+# docs); the large-Q points dominate, roughly half an hour per paper
+# config on a server core. dev-frodo/dev-simple finish in seconds. Extra
+# flags forward to the bench, e.g. --q-values 64,256 --workloads hotset.
 #
 # Usage:
 #   ./scripts/f1-epoch.sh [--config <name>] [-- extra flags forwarded to the bench]

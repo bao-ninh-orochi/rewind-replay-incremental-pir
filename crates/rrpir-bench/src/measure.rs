@@ -351,6 +351,49 @@ pub fn measure_sequential<T>(warmup: u32, reps: u32, mut op: impl FnMut() -> T) 
     Stats::from_samples(&samples)
 }
 
+/// Evicts the data caches between timed operations by rewriting a buffer
+/// larger than any last-level cache this crate runs on (64 MiB by
+/// default, [`CacheEvictor::DEFAULT_BYTES`]; a C4D/Turin core's L3 slice is
+/// 32 MB, an Apple M1's L2+SLC 20 MB). A bench calls [`CacheEvictor::evict`]
+/// untimed, right before a timed call, when the real protocol would reach
+/// that call with cold caches -- e.g. a client's `finish`, which in a real
+/// deployment runs after its own `Query` has streamed the whole `ρ×n`
+/// public matrix through the cache. Read-modify-write of every word, so
+/// every line is both loaded and dirtied; the buffer is `black_box`ed so
+/// the pass cannot be optimized away.
+pub struct CacheEvictor {
+    buf: Vec<u64>,
+    pass: u64,
+}
+
+impl CacheEvictor {
+    /// The default buffer size: 64 MiB.
+    pub const DEFAULT_BYTES: usize = 64 << 20;
+
+    /// A buffer of `bytes` (at least one word), zero-initialized.
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            buf: vec![0u64; (bytes / 8).max(1)],
+            pass: 0,
+        }
+    }
+
+    /// The buffer's size in bytes.
+    pub fn bytes(&self) -> usize {
+        self.buf.len() * 8
+    }
+
+    /// Rewrite every word of the buffer once.
+    pub fn evict(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
+        let pass = self.pass;
+        for word in self.buf.iter_mut() {
+            *word = word.wrapping_add(pass);
+        }
+        black_box(&self.buf);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,5 +638,15 @@ mod tests {
         });
         assert_eq!(calls, 4);
         assert_eq!(stats.reps, 4);
+    }
+
+    #[test]
+    fn cache_evictor_rewrites_every_word() {
+        let mut ev = CacheEvictor::new(4096);
+        assert_eq!(ev.bytes(), 4096);
+        ev.evict();
+        ev.evict();
+        assert!(ev.buf.iter().all(|&w| w == 3), "two passes add 1 then 2");
+        assert_eq!(CacheEvictor::new(0).bytes(), 8, "at least one word");
     }
 }

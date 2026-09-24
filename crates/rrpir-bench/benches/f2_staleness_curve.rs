@@ -204,6 +204,10 @@ fn run<S: LweScheme>(
         let mut growth = GrowingStaleness::new();
         let mut staleness = Staleness::new();
         let mut last_achieved_c = 0usize;
+        // Rows are written only after this spread's end-to-end self-check
+        // (below) passes, so an abort never leaves rows in the append-only
+        // CSV.
+        let mut spread_rows: Vec<Vec<String>> = Vec::new();
 
         for &c_target in &grid {
             let delta = c_target.saturating_sub(growth.touched_len());
@@ -343,7 +347,7 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&recover_stats));
             row.extend(stats_fields(&replay_stats));
             row.push(client_total_ns.to_string());
-            sink.row(&row)?;
+            spread_rows.push(row);
         }
 
         // Self-check #2 (outside every timer): at the largest achieved c,
@@ -367,6 +371,9 @@ fn run<S: LweScheme>(
             cfg.name,
             S::NAME
         );
+        for row in &spread_rows {
+            sink.row(row)?;
+        }
 
         println!(
             "f2_staleness_curve {}/{} spread={spread:?}: {} grid points, max c={last_achieved_c} (nw={nw})",

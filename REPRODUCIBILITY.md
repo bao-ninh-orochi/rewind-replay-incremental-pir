@@ -157,6 +157,7 @@ check, never a source of numbers for the paper.
 
 ```console
 $ scripts/reproduce-all.sh
+$ scripts/reproduce-all.sh --skip t6      # every ID except T6
 ```
 
 Runs every ID's own script below, in order, at that script's own paper-scale default config
@@ -229,8 +230,13 @@ Included in the `report` step's wall-clock, not timed separately.
 
 ### F1 — client work over an epoch vs. Q
 
-`scripts/f1-epoch.sh` (no `--config`) runs `frodo-16` and `simple-18`. `Q=1024` is the
-expensive tail: it pays a real `Answer` (`Θ(N̂w)`) once per query, per repetition, per strategy.
+`scripts/f1-epoch.sh` (no `--config`) runs `frodo-16` and `simple-18`, two workloads
+(`uniform`, `hotset`), `Q ∈ {1,4,16,64,256,1024, n−1, 2n, 4n}`. Each `(workload, Q)`'s query and
+answer stream is computed once (untimed) and replayed by every strategy and repetition; a 64 MiB
+cache-eviction pass precedes every timed `finish`. `Q > 1024` runs 3 timed repetitions after 1
+warm-up (recorded per row). The large-`Q` points dominate. The historical wall-clock below is
+from the old design, which re-ran `Query`+`Answer` per query per strategy per repetition and
+stopped at `Q=1024`.
 
 ### F2 — per-query cost vs. staleness c
 
@@ -240,8 +246,10 @@ expensive tail: it pays a real `Answer` (`Θ(N̂w)`) once per query, per repetit
 ### T3 — time travel
 
 `scripts/t3-timetravel.sh` (no `--config`) runs `frodo-16` and `simple-18`, windows
-`W ∈ {64, 256, 1024}`. Cost here scales with the window/`τ`, not with `N`, so this step is fast
-even at paper scale.
+`W ∈ {64, 256, 1024, 4096}`. Cost here scales with the window/`τ`, not with `N`; `W=4096` holds
+about 8.4M transcript entries (indexed twice) and takes a few minutes. `as_of_step_*` times the
+as-of step alone (`TimeTravelClient::replay_to`), next to the legacy `as_of_extra_ns`
+median difference.
 
 ### T4 — incremental index PIR
 

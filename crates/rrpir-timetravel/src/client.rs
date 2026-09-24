@@ -68,7 +68,7 @@
 
 use crate::error::TtError;
 use crate::index::ArchiveIndex;
-use rrpir_uipir::{IndexReader, ServerAnswer, Transcript, TranscriptBounds};
+use rrpir_uipir::{IndexReader, ServerAnswer, Transcript, TranscriptBounds, UipirError};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
@@ -239,6 +239,42 @@ impl<C: IndexReader> TimeTravelClient<C> {
     ) -> Result<C::Record, TtError> {
         let (record, v) = self.inner.read_at_pin(p, a)?;
         let out = self.value_at(record, t, &v)?;
+        Ok(self.inner.decode(out))
+    }
+
+    /// Step 4 of the as-of query (paper Fig. 5) alone: move `record`'s
+    /// value at the pin (`v_pin = D_{t̄}[record]`, what
+    /// [`IndexReader::read_at_pin`] returns) to version `t`, with no Rewind
+    /// or Recover. [`TimeTravelClient::finish_as_of`] is `read_at_pin`
+    /// followed by exactly this, so this is the part of an as-of read that
+    /// depends on `t` -- the step a benchmark times on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`TtError::VersionOutOfReach`] if `t` is outside
+    /// [`TimeTravelClient::reach`];
+    /// [`rrpir_uipir::UipirError::RecordIndexOutOfRange`] or
+    /// [`rrpir_uipir::UipirError::LengthMismatch`] (wrapped in
+    /// [`TtError::Uipir`]) if `record` is out of range or `v_pin` is not
+    /// exactly one record wide -- checked here because, unlike
+    /// `finish_as_of`, this method takes `v_pin` from the caller.
+    pub fn replay_to(&self, record: u32, v_pin: &[u32], t: u32) -> Result<C::Record, TtError> {
+        let num_records = self.inner.num_records();
+        if record >= num_records {
+            return Err(TtError::Uipir(UipirError::RecordIndexOutOfRange {
+                index: record,
+                bound: num_records,
+            }));
+        }
+        let width = self.inner.record_cells() as usize;
+        if v_pin.len() != width {
+            return Err(TtError::Uipir(UipirError::LengthMismatch {
+                what: "v_pin",
+                expected: width,
+                got: v_pin.len(),
+            }));
+        }
+        let out = self.value_at(record, t, v_pin)?;
         Ok(self.inner.decode(out))
     }
 

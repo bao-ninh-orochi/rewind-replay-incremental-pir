@@ -240,6 +240,10 @@ fn load(source: &dyn CsvSource, bench: &str) -> Result<Option<Table>, BenchError
 fn fmt_num(raw: &str) -> String {
     match raw.parse::<f64>() {
         Ok(v) if v.is_finite() && v == v.trunc() && v.abs() < 1e15 => format!("{}", v as i64),
+        // A ratio or fraction below 0.01 (e.g. `(Q+1)/n` at small `Q`, or
+        // `c/(nw)` at small `c`) would print as `0.000`/`0.001` at a fixed
+        // three decimals; keep three significant digits instead.
+        Ok(v) if v.is_finite() && v != 0.0 && v.abs() < 0.01 => format!("{v:.2e}"),
         Ok(v) if v.is_finite() => format!("{v:.3}"),
         _ => raw.to_string(),
     }
@@ -436,6 +440,7 @@ const T1_PHASE_A_COLUMNS: &[(&str, &str)] = &[
     ("codec_bytes_per_entry", "codec (B/entry)"),
     ("fixed_width_bits_per_entry", "L (bits/entry)"),
     ("staleness_apply_median_ns", "StalenessUpdate (ns/entry)"),
+    ("staleness_apply_into_support", "... into |supp F|"),
 ];
 
 const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
@@ -537,7 +542,8 @@ const T2_COLUMNS: &[(&str, &str)] = &[
     ("ratio_restricted", "patch/Rewind, restricted"),
     ("ratio_full", "patch/Rewind, full"),
     ("maintain_ns_per_cell", "maintain (ns/cell, see caption)"),
-    ("q_star", "Q* = (patch-maintain)/Rewind"),
+    ("q_star", "Q*, restricted Rewind"),
+    ("q_star_full", "Q*, full Rewind"),
     ("n_minus_1", "n-1"),
 ];
 
@@ -608,6 +614,10 @@ fn derive_t2(staleness: &Table) -> Table {
             (Some(p), Some(m), Some(r)) if r != 0.0 && p > m => Some((p - m) / r),
             _ => None,
         };
+        let q_star_full = match (patch, maintain_v, full) {
+            (Some(p), Some(m), Some(f)) if f != 0.0 && p > m => Some((p - m) / f),
+            _ => None,
+        };
         let n_minus_1 = lwe_dim.map(|n| n - 1.0);
 
         rows.push(vec![
@@ -622,6 +632,7 @@ fn derive_t2(staleness: &Table) -> Table {
             opt_f64_to_field(ratio_full),
             opt_f64_to_field(maintain_v),
             opt_f64_to_field(q_star),
+            opt_f64_to_field(q_star_full),
             opt_f64_to_field(n_minus_1),
         ]);
     }
@@ -638,7 +649,9 @@ is expected below `n` (and its `Q*` below `n−1`). *restricted* can land above 
 the other records whole, so its cost per changed cell can fall far below one multiply-add — the \
 paper's \"at most `c`\" is an upper bound. *restricted* is the client's \
 real, shipped Rewind path (`Client::finish`), *full* is shown alongside for context. \
-`patch_ns_per_cell` and both Rewind columns are priced per the same denominator — the staleness \
+`Q*` is shown for both Rewind variants: *restricted* is what a client that runs \
+Rewind itself pays, *full* matches the paper's \"at most `c` per query\" (and server-side \
+Rewind). `patch_ns_per_cell` and both Rewind columns are priced per the same denominator — the staleness \
 `c` (changed cells \
 of `F`) at that row, never a per-operation count — so each ratio is genuinely patch time / \
 Rewind time for the *same* `F` (an earlier bug priced restricted Rewind per the op count it \
@@ -679,21 +692,38 @@ fn section_t2(source: &dyn CsvSource) -> Section {
 const F1_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("workload", "workload"),
     ("strategy", "strategy"),
     ("q", "Q"),
     ("client_total_median_ns", "client total (ns)"),
     ("strategy_median_ns", "maintenance+patch (ns)"),
+    ("close_median_ns", "closing move (ns)"),
     ("pin_moves", "pin moves"),
-    ("ratio_vs_patch_every_batch", "ratio vs. patch-every-batch"),
+    ("ratio_vs_patch_every_batch", "time ratio"),
+    ("op_ratio_vs_patch_every_batch", "op ratio"),
     ("paper_bound_q_plus_1_over_n", "(Q+1)/n bound"),
+    (
+        "ratio_with_close_vs_patch_every_batch",
+        "time ratio, whole epoch",
+    ),
+    (
+        "op_ratio_with_close_vs_patch_every_batch",
+        "op ratio, whole epoch",
+    ),
 ];
+
+const F1_NOTE: &str = "Ratios are against `patch-every-batch` at the same workload and `Q`. \
+*time ratio* divides median wall-clock; *op ratio* divides exact multiply-add/addition counts \
+(`maintain+rewind+patch`) -- only the op ratio is in the unit of the paper's `(Q+1)/n` bound \
+(§2.3). The plain columns stop \"until the pin moves\"; the *whole epoch* columns add a closing \
+pin move (a patch of whatever `F` is left) to every strategy (§4.5).";
 
 fn section_f1(source: &dyn CsvSource) -> Section {
     match load(source, "f1_epoch") {
         Ok(Some(t)) => table_section(
             "F1",
             "Client work over an epoch vs. Q (§4.5, §8.2)",
-            "",
+            F1_NOTE,
             "f1",
             F1_COLUMNS,
             &t,
@@ -761,7 +791,8 @@ const T3_COLUMNS: &[(&str, &str)] = &[
     ("target_t", "t"),
     ("finish_as_of_median_ns", "finish as-of (ns)"),
     ("finish_current_median_ns", "finish current (ns)"),
-    ("as_of_extra_ns", "as-of extra (ns)"),
+    ("as_of_step_median_ns", "as-of step (ns)"),
+    ("as_of_extra_ns", "as-of minus current (ns)"),
     ("server_answer_median_ns", "server answer (ns)"),
     ("history_median_ns", "history (ns)"),
     ("history_versions", "history versions"),
@@ -820,9 +851,12 @@ const T4_RESIZE_COLUMNS: &[(&str, &str)] = &[
     ("resize_final_capacity", "final capacity"),
     ("resizes", "resizes"),
     ("inserts", "inserts"),
-    ("setup_work_madds_total", "Setup work (mult-adds)"),
+    ("setup_work_madds_total", "Setup work (mult-adds, counted)"),
     ("setup_s_total", "Setup time (s)"),
-    ("amortized_madds_per_insert", "amortized mult-adds/insert"),
+    (
+        "amortized_madds_per_insert",
+        "amortized mult-adds/insert (counted)",
+    ),
     ("nw", "nw"),
     ("amortized_ratio", "amortized/(nw)"),
 ];
@@ -892,7 +926,8 @@ const T5_COLUMNS: &[(&str, &str)] = &[
     ("policy", "policy"),
     ("q_max", "Q max"),
     ("queries", "queries"),
-    ("first_move_at", "first move at"),
+    ("first_move_query", "first move (query #)"),
+    ("first_move_at", "first move (event #)"),
     ("moves", "moves"),
     ("total_cost", "total cost"),
     ("opt_cost", "offline OPT"),

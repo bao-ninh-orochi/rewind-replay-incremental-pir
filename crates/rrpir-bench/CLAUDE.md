@@ -10,11 +10,12 @@ Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
 `eth_trace` (`parse_trace_comparisons`, the CANS-deployment comparison
 columns of the T6 mainnet trace), `measure`
-(`measure`/`measure_batched`/`measure_sequential`/`Stats`),
+(`measure`/`measure_batched`/`measure_sequential`/`Stats`, and `CacheEvictor`,
+the untimed cache-eviction pass `f1_epoch` runs before each timed `finish`),
 `report` (`build_report`, `Table`/`Row`/`CsvSource` — the CSV-to-report
 generator), `staleness_build` (exact-count batch
 construction and incremental support growth — `Spread`, `k_cells_batch`,
-`full_record_batch`, `GrowingStaleness`, `log_grid`; used by
+`full_record_batch`, `GrowingStaleness`, `log_grid`, and the `hotset` workload's `HotSet`/`hot_k_cells_batch`; used by
 `t1_staleness_ops`/`f1_epoch`/`f2_staleness_curve`), `t5_sim` (the pure
 combinatorial pin-policy simulator and offline-optimum DP — `Trace`, the
 five named trace generators, `simulate_policy`, `opt_dp`; used by

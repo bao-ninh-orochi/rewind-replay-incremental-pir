@@ -43,12 +43,17 @@
 # wrote. Starting a clean paper-scale run over: clear $RRPIR_RESULTS_DIR
 # (default results/) first.
 #
+# --skip <ids> (comma-separated step ids: n0,t1,f1,f2,t3,t4,t5,t6,report)
+# leaves those steps out, e.g. --skip t6 when the eth_getBalance
+# application is measured elsewhere.
+#
 # Usage:
-#   ./scripts/reproduce-all.sh [--dev]
+#   ./scripts/reproduce-all.sh [--dev] [--skip <ids>]
 #
 # Examples:
-#   ./scripts/reproduce-all.sh          # paper scale: hours, the only job that should be running
-#   ./scripts/reproduce-all.sh --dev    # dev scale: minutes, a pipeline smoke test
+#   ./scripts/reproduce-all.sh              # paper scale: hours, the only job that should be running
+#   ./scripts/reproduce-all.sh --dev        # dev scale: minutes, a pipeline smoke test
+#   ./scripts/reproduce-all.sh --skip t6    # paper scale, without T6
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,13 +63,16 @@ usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then usage; exit 0; fi
 
 SCALE="paper"
-if [[ "${1:-}" == --dev ]]; then
-    SCALE="dev"
-    shift
-fi
-if [[ $# -gt 0 ]]; then
-    die "unexpected argument: $1 (see --help)"
-fi
+SKIP=","
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dev)  SCALE="dev"; shift ;;
+        --skip) [[ $# -ge 2 ]] || die "--skip needs a comma-separated list of step ids"
+                SKIP=",$2,"; shift 2 ;;
+        *)      die "unexpected argument: $1 (see --help)" ;;
+    esac
+done
+is_skipped() { [[ "$SKIP" == *",$1,"* ]]; }
 
 export RRPIR_GIT_COMMIT="${RRPIR_GIT_COMMIT:-$(git_commit)}"
 export RRPIR_MACHINE="${RRPIR_MACHINE:-$(machine_tag)}"
@@ -93,9 +101,9 @@ step_eta() {
     case "$id" in
         n0)     echo "well under a second" ;;
         t1)     echo "up to a few hours across all 6 paper configs (simple-20's Setup alone is on the order of 10^12 multiply-adds)" ;;
-        f1)     echo "minutes to tens of minutes (Q=1024 pays a real Answer per query, per repetition, per strategy)" ;;
+        f1)     echo "tens of minutes per config (two workloads, Q up to 4n; queries/answers precomputed once per (workload, Q))" ;;
         f2)     echo "tens of seconds to a few minutes across all 4 configs" ;;
-        t3)     echo "well under a minute" ;;
+        t3)     echo "a few minutes (windows up to W=4096)" ;;
         t4)     echo "minutes (the resize run's final rebuild is the most expensive part)" ;;
         t5)     echo "seconds" ;;
         t6)     echo "several minutes, dominated by two serial per-segment Setup calls at store-build time" ;;
@@ -131,6 +139,11 @@ DECOMPRESSIONS_WARN_FLOOR=10000
 run_step() {
     local id=$1 desc=$2
     shift 2
+    if is_skipped "$id"; then
+        log "[$id] $desc -- skipped (--skip)"
+        echo "[$id] skipped (--skip)" >> "$LOG_FILE"
+        return 0
+    fi
     log "[$id] $desc -- expected: $(step_eta "$id")"
     local swap_before swap_after start end elapsed rc
     local decompressions_before decompressions_after decompressions_delta

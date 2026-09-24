@@ -159,6 +159,71 @@ pub fn k_cells_batch<R: Rng + ?Sized>(
         .collect()
 }
 
+/// A fixed "hot set" of cells that a [`hot_k_cells_batch`] workload keeps
+/// changing: `records` (distinct, sorted) and, within each of them, only
+/// cells `0..cells_per_record`. Its size `records.len() * cells_per_record`
+/// bounds the staleness `c` however many batches land, so repeated changes
+/// to the same cells (`c << C`, paper §4.5) are guaranteed by construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotSet {
+    /// The hot records, distinct and sorted.
+    pub records: Vec<u32>,
+    /// How many leading cells of each hot record are hot.
+    pub cells_per_record: u32,
+}
+
+impl HotSet {
+    /// Draw `num_records` distinct hot records uniformly from `layout`
+    /// (clamped to `N̂`), each with its first `cells_per_record` cells hot
+    /// (clamped to `w`).
+    pub fn draw<R: Rng + ?Sized>(
+        layout: Layout,
+        num_records: u32,
+        cells_per_record: u32,
+        rng: &mut R,
+    ) -> Self {
+        Self {
+            records: distinct_sorted(rng, layout.num_records(), num_records),
+            cells_per_record: cells_per_record.clamp(1, layout.record_cells()),
+        }
+    }
+
+    /// Number of hot cells, the ceiling on `c` this workload can reach.
+    pub fn cells(&self) -> usize {
+        self.records.len() * self.cells_per_record as usize
+    }
+}
+
+/// Like [`k_cells_batch`], but confined to `hot`: `num_ops` distinct hot
+/// records (clamped to the hot set's size), each with `k` distinct hot
+/// cells (clamped to `hot.cells_per_record`) bumped from `db`'s current
+/// value -- so every entry is a real change, and across batches the same
+/// cells change again and again.
+pub fn hot_k_cells_batch<R: Rng + ?Sized>(
+    db: &Database,
+    plaintext_bits: u32,
+    num_ops: u32,
+    k: u32,
+    hot: &HotSet,
+    rng: &mut R,
+) -> Vec<Update> {
+    let picks = distinct_sorted(rng, hot.records.len() as u32, num_ops);
+    picks
+        .into_iter()
+        .map(|slot| {
+            let record = hot.records[slot as usize];
+            let mut value = db.record(record).to_vec();
+            for cell in distinct_cells(rng, hot.cells_per_record, k) {
+                value[cell as usize] = bump(value[cell as usize], plaintext_bits);
+            }
+            Update {
+                index: record,
+                value,
+            }
+        })
+        .collect()
+}
+
 /// Build a batch of `num_ops` updates, each rewriting *every* cell of a
 /// distinct record read from `db`'s current state (every cell bumped, so
 /// every one of the `w` cells is a real, guaranteed change).
@@ -357,6 +422,46 @@ mod tests {
             let before = db.record(op.index);
             assert!(before.iter().zip(op.value.iter()).all(|(a, b)| a != b));
         }
+    }
+
+    /// Every entry lands inside the hot set, every op changes exactly `k`
+    /// cells, and repeated batches revisit the same cells: the distinct
+    /// cells touched over many batches never exceed the hot set's size.
+    #[test]
+    fn hot_k_cells_batch_stays_in_the_hot_set_and_repeats() {
+        let (mut db, layout) = small_db(64, 10, 8);
+        let mut rng = ChaCha20Rng::seed_from_u64(3);
+        let hot = HotSet::draw(layout, 8, 4, &mut rng);
+        assert_eq!(hot.records.len(), 8);
+        assert_eq!(hot.cells(), 32);
+        let mut touched = HashSet::new();
+        let mut entries = 0usize;
+        for _ in 0..20 {
+            let batch = hot_k_cells_batch(&db, 8, 5, 2, &hot, &mut rng);
+            assert_eq!(batch.len(), 5);
+            for op in &batch {
+                assert!(hot.records.contains(&op.index), "op={op:?}");
+                let before = db.record(op.index);
+                let changed: Vec<usize> = before
+                    .iter()
+                    .zip(op.value.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(cell, _)| cell)
+                    .collect();
+                assert_eq!(changed.len(), 2, "op={op:?}");
+                assert!(changed.iter().all(|&c| c < 4), "op={op:?}");
+                for cell in changed {
+                    touched.insert((op.index, cell));
+                    entries += 1;
+                }
+            }
+            for op in &batch {
+                db.record_mut(op.index).copy_from_slice(&op.value);
+            }
+        }
+        assert!(touched.len() <= hot.cells());
+        assert!(entries > 2 * touched.len(), "cells must change repeatedly");
     }
 
     #[test]

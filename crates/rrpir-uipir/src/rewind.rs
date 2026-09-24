@@ -93,6 +93,7 @@ pub fn rewind(
 ) -> Result<usize, UipirError> {
     let rows = layout.rows() as usize;
     let cols = layout.cols() as usize;
+    let w = layout.record_cells();
     if qu.len() != rows {
         return Err(UipirError::LengthMismatch {
             what: "query",
@@ -119,17 +120,21 @@ pub fn rewind(
         // `layout.row(record) < layout.rows() == qu.len()` (Layout's own
         // invariant, proved and tested in rrpir-lwe).
         let qu_row = qu[layout.row(record) as usize];
+        // `col(record, κ) = (record mod ℓ)·w + κ`: the record's column base
+        // is computed once here, not once per cell -- the per-cell `mod ℓ`
+        // cost a full Rewind about 1.8x a restricted one for identical work.
+        let col_base = layout.col(record, 0) as usize;
         for &(cell, delta) in cells {
-            if cell >= layout.record_cells() {
+            if cell >= w {
                 return Err(UipirError::CellIndexOutOfRange {
                     index: cell,
-                    bound: layout.record_cells(),
+                    bound: w,
                 });
             }
             // Safe: `record < num_records` and `cell < record_cells`
-            // guarantee `layout.col(record, cell) < layout.cols() ==
-            // ans.len()`.
-            let col = layout.col(record, cell) as usize;
+            // guarantee `col_base + cell = layout.col(record, cell) <
+            // layout.cols() == ans.len()`.
+            let col = col_base + cell as usize;
             ans[col] = ans[col].wrapping_sub(qu_row.wrapping_mul(delta as u32));
             multiply_adds += 1;
         }
@@ -161,6 +166,7 @@ pub fn rewind_restricted(
 ) -> Result<usize, UipirError> {
     let rows = layout.rows() as usize;
     let cols = layout.cols() as usize;
+    let w = layout.record_cells();
     if qu.len() != rows {
         return Err(UipirError::LengthMismatch {
             what: "query",
@@ -189,14 +195,15 @@ pub fn rewind_restricted(
             });
         }
         let qu_row = qu[layout.row(record) as usize];
+        let col_base = layout.col(record, 0) as usize;
         for &(cell, delta) in cells {
-            if cell >= layout.record_cells() {
+            if cell >= w {
                 return Err(UipirError::CellIndexOutOfRange {
                     index: cell,
-                    bound: layout.record_cells(),
+                    bound: w,
                 });
             }
-            let col = layout.col(record, cell) as usize;
+            let col = col_base + cell as usize;
             ans[col] = ans[col].wrapping_sub(qu_row.wrapping_mul(delta as u32));
             multiply_adds += 1;
         }
