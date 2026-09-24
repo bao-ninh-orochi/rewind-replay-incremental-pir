@@ -17,8 +17,8 @@ src/
                 uniform s, discrete Gaussian e, σ=6.4)
   sampler.rs    public-matrix expansion (ChaCha20, seekable) + secret/error
                 samplers (pub(crate))
-  matvec.rs     blocked accumulate kernel + the cols(i)-windowed variant
-                Recover uses (pub(crate))
+  matvec.rs     blocked kernel (Answer's row-major D) + column-dot
+                accumulate (Recover, Prepare's column-major H) (pub(crate))
   parallel.rs   scoped-thread fan-out behind *_parallel (pub(crate))
   noise.rs      log2 tail bounds (Bernstein for Frodo, sub-Gaussian for
                 Simple), max_plaintext_bits, index_pir_params
@@ -28,7 +28,7 @@ src/
                 query, answer, recover
   prepared.rs   PreparedQuery/PreparedState; prepare, query_prepared,
                 recover_prepared, repair_prepared (FrodoPIR Fig. 1)
-  patch.rs      CellDelta; patch_hint (entry-level, TouchedRuns)
+  patch.rs      CellDelta; patch_hint (entry-level hint patch, Eq. (2))
   size.rs       byte sizes of hint/query/answer/public-params
 ```
 

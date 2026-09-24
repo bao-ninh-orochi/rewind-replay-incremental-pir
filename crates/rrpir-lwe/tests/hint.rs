@@ -2,8 +2,14 @@
 //! computation (not `compute_hint` itself), and the parallel/serial
 //! equivalence contract [`setup_parallel`](rrpir_lwe::setup_parallel)
 //! promises.
+//!
+//! `Hint` stores `H` column-major (S9: `as_slice()[j·n+k] = H[k][j]`); the
+//! naive reference below is still built row-major (the mathematical
+//! statement of `H = A·D` is naturally row-indexed-first) and then
+//! compared against the column-major buffer at the transposed offset, so
+//! this file is also the test that pins the storage transpose itself.
 
-use rrpir_lwe::{Database, Frodo, Layout, LweConfig, Simple, setup, setup_parallel};
+use rrpir_lwe::{Database, Frodo, Layout, LweConfig, LweScheme, Simple, setup, setup_parallel};
 
 /// `H[k][x] = Σ_r A^T[r][k]·D[r][x]`, computed directly from the setup's
 /// own `matrix`/`db` (not by calling `compute_hint`), for both schemes.
@@ -49,17 +55,67 @@ fn assert_naive_hint_matches(
     let rows = layout.rows() as usize;
     let cols = layout.cols() as usize;
     let n = lwe_dim as usize;
+    // Column-major (S9): `expected[x*n+k] = H[k][x]`. Only the storage
+    // order changed from the pre-S9 `k*cols+x`; the summed terms are
+    // identical.
     let mut expected = vec![0u32; n * cols];
     for r in 0..rows {
         for k in 0..n {
             let aik = a_t[r * n + k];
             for x in 0..cols {
-                let idx = k * cols + x;
+                let idx = x * n + k;
                 expected[idx] = expected[idx].wrapping_add(aik.wrapping_mul(cells[r * cols + x]));
             }
         }
     }
     assert_eq!(hint, expected.as_slice());
+}
+
+/// [`Hint::column`](rrpir_lwe::Hint::column) returns exactly `H[:,j]` —
+/// the per-column layout invariant S9 relies on — against a naive,
+/// independent computation, for small random shapes and both schemes.
+#[test]
+fn hint_column_matches_naive_column_sum() {
+    for (num_records, w, lwe_dim) in [(5u32, 3u32, 6u32), (12, 2, 9), (7, 4, 5), (1, 1, 1)] {
+        check_hint_column_matches_naive::<Frodo>(num_records, w, lwe_dim, 0x50);
+        check_hint_column_matches_naive::<Simple>(num_records, w, lwe_dim, 0x51);
+    }
+}
+
+fn check_hint_column_matches_naive<S: LweScheme>(
+    num_records: u32,
+    w: u32,
+    lwe_dim: u32,
+    seed_byte: u8,
+) {
+    let layout = Layout::for_scheme::<S>(num_records, w).unwrap();
+    let config = LweConfig::new(lwe_dim, 8).unwrap();
+    let records: Vec<u32> = (0..num_records * w).map(|x| (x * 11 + 3) % 200).collect();
+    let db = Database::from_records(layout, &records, 8).unwrap();
+    let dep = setup::<S>(config, db, [seed_byte; 32]).unwrap();
+
+    let a_t = dep.matrix.as_slice();
+    let cells = dep.db.cells();
+    let n = lwe_dim as usize;
+    let cols = layout.cols() as usize;
+    let rows = layout.rows() as usize;
+
+    for j in 0..cols {
+        let column = dep.hint.column(j as u32);
+        assert_eq!(column.len(), n, "scheme={} j={j}", S::NAME);
+        for (k, &got) in column.iter().enumerate() {
+            let mut expected = 0u32;
+            for r in 0..rows {
+                expected = expected.wrapping_add(a_t[r * n + k].wrapping_mul(cells[r * cols + j]));
+            }
+            assert_eq!(
+                got,
+                expected,
+                "scheme={} n={n} cols={cols} j={j} k={k}",
+                S::NAME
+            );
+        }
+    }
 }
 
 /// `setup_parallel` (same config/db/seed) matches `setup` bit for bit, at

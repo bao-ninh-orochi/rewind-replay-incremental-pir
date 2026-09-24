@@ -1,14 +1,12 @@
-// PORTED-FROM: IKPIR crates/ikpir-common/src/backend/patch.rs @ fcfb2b5 (Apache-2.0)
-// `TouchedRuns` (rebuild/is_empty/apply) is kept, adapted: column offsets
-// are `u32` (not `u16` -- IKPIR's own `translate` doc notes a u16 can
-// truncate at wide reshape rows; this crate avoids the hazard outright)
-// and deltas are `i32` (not `i64`, matching `CellDelta::delta`); there is
-// no `column_of` translation closure, because `Layout::row`/`Layout::col`
-// already compute the final hint row/column for both schemes (IKPIR needs
-// the closure only because its row/cell coordinates arrive in
-// pre-reshape space). The group-by-row step and `CellDelta` are new: they
-// have no `ikpir-common` equivalent (IKPIR receives already row-grouped
-// deltas from its server crate, which this crate does not have).
+// PREVIOUSLY PORTED-FROM: IKPIR crates/ikpir-common/src/backend/patch.rs @
+// fcfb2b5 (Apache-2.0). `TouchedRuns`, the row-major run-coalescing kernel
+// adapted from it, is removed by S9 (hint column-major): its only purpose
+// was to fake column contiguity over a row-major `H` by inverting the
+// loops and coalescing touched columns into runs; a column-major `H`
+// already has that contiguity, so patching is now a plain sort-merge-axpy
+// with no relation to IKPIR's kernel. `CellDelta` and the
+// validate-before-apply structure were always this crate's own. See
+// `NOTICE`.
 
 //! `patch_hint` — the entry-level hint patch, Eq. (2), the incremental
 //! baseline the paper's Rewind is measured against.
@@ -25,26 +23,34 @@
 //!
 //! # Design / architecture
 //!
-//! Executing the formula literally — one hint column at a time, `k`
-//! inside — would make a batch of `t` patched columns sweep the whole
-//! `n×ω` hint `t` times (`H` is row-major, so consecutive `k` for one
-//! column are `ω` apart). `TouchedRuns` (crate-internal) inverts the loops: `k` (the
-//! hint row) outside, the touched columns — coalesced into contiguous
-//! runs — inside, so the patch makes **one** pass over the hint. Because
-//! `record`s sharing a row have adjacent columns (`col(i,κ)=(i mod
-//! ℓ)·w+κ`), a batch of edits to nearby records often coalesces into few,
-//! wide runs.
+//! `H` is stored column-major ([`crate::pir::Hint`], S9), so `H[:,x]` —
+//! the one column Eq. (2) updates per changed cell — is already a
+//! contiguous `n`-entry slice: executing the formula literally, one delta
+//! at a time, is now exactly the cache-friendly access pattern. (This used
+//! to be the *slow* order — consecutive `k` for one column were `ω`
+//! apart in the old row-major `H` — which is what the now-removed
+//! `TouchedRuns` kernel existed to work around, by inverting the loops and
+//! coalescing touched columns into contiguous runs; see this file's
+//! header.)
 //!
-//! `patch_hint` first groups the flat `&[CellDelta]` by `row(record)`
-//! (several distinct records can share one row when `ℓ>1`), validating
-//! every delta's `record`/`cell` *before* applying any of them (server
-//! validates the whole batch atomically — ONR-005), then runs
-//! `TouchedRuns` once per touched row.
+//! `patch_hint` validates every delta's `record`/`cell` *before* applying
+//! any of them (server validates the whole batch atomically — ONR-005),
+//! maps each surviving delta to `(col, row, γ)`, and sorts by `(col,
+//! row)`. Sorting by column first (not row first) keeps one `H^T` column
+//! hot across consecutive deltas that share it, even when they come from
+//! *different* rows — several records share a row when `ℓ>1`, but several
+//! different rows can also share a column, when their `(record mod
+//! ℓ)·w+κ` coincide. The sort also brings duplicates of one `(record,
+//! cell)` — equivalently, one exact `(row, col)` pair — together, so they
+//! merge by wrapping sum (the same folding `TouchedRuns` used to do per
+//! row, now flat over the whole batch, dropping merged sums of zero).
+//! Each surviving group then applies one contiguous axpy `H^T[col][:] +=
+//! γ·A^T[row][:]`.
 //!
 //! # Complexity
 //!
-//! `O(deltas.len()·log(deltas.len()))` to group and sort, plus
-//! `Θ(touched_columns·n)` to apply — `Θ(n)` per changed cell, matching
+//! `O(deltas.len()·log(deltas.len()))` to sort, plus `Θ(distinct
+//! (row,col) groups · n)` to apply — `Θ(n)` per changed cell, matching
 //! the paper's Eq. (2) cost.
 //!
 //! # Related files
@@ -56,7 +62,6 @@
 use crate::error::LweError;
 use crate::pir::{Hint, PublicMatrix, PublicParams};
 use crate::scheme::LweScheme;
-use std::collections::BTreeMap;
 
 /// One record's changed cell: `(j, κ, γ)` in the paper's notation.
 ///
@@ -73,113 +78,6 @@ pub struct CellDelta {
     pub cell: u32,
     /// The signed net change, `γ`.
     pub delta: i32,
-}
-
-/// One database row's touched hint columns, coalesced into maximal
-/// contiguous runs. Reuse one instance across a batch: [`rebuild`]
-/// clears and refills, keeping the allocations.
-///
-/// [`rebuild`]: Self::rebuild
-pub(crate) struct TouchedRuns {
-    /// Deltas of every touched column, run by run, in column order.
-    deltas: Vec<u32>,
-    /// `(first hint column, run length)` per run, in column order.
-    runs: Vec<(usize, usize)>,
-    /// Sort/merge scratch for [`rebuild`](Self::rebuild).
-    scratch: Vec<(usize, u32)>,
-}
-
-impl TouchedRuns {
-    /// An empty buffer that has not allocated yet.
-    pub(crate) const fn new() -> Self {
-        Self {
-            deltas: Vec::new(),
-            runs: Vec::new(),
-            scratch: Vec::new(),
-        }
-    }
-
-    /// Refill from one row's sparse `(column, Δ)` edits (already in final
-    /// hint-column coordinates — no translation).
-    ///
-    /// Zero deltas are dropped, duplicate columns are summed, and the
-    /// survivors are coalesced into runs.
-    ///
-    /// # Complexity
-    ///
-    /// `O(t log t)` in the number of edits `t`.
-    pub(crate) fn rebuild(&mut self, cells: &[(u32, i32)]) {
-        self.scratch.clear();
-        self.deltas.clear();
-        self.runs.clear();
-
-        self.scratch.extend(
-            cells
-                .iter()
-                .filter(|(_, delta)| *delta != 0)
-                .map(|&(col, delta)| (col as usize, delta as u32)),
-        );
-        // Coalescing needs column order; sorting here costs one pass per
-        // row, far cheaper than the alternative of splitting runs inside
-        // the lwe_dim-deep sweep below.
-        self.scratch.sort_unstable_by_key(|&(col, _)| col);
-
-        let mut last_col: Option<usize> = None;
-        for i in 0..self.scratch.len() {
-            let (col, delta) = self.scratch[i];
-            match last_col {
-                Some(prev) if prev == col => {
-                    let last = self
-                        .deltas
-                        .last_mut()
-                        .expect("a previous column implies a pushed delta");
-                    *last = last.wrapping_add(delta);
-                }
-                Some(prev) if prev + 1 == col => {
-                    self.deltas.push(delta);
-                    self.runs
-                        .last_mut()
-                        .expect("a previous column implies an open run")
-                        .1 += 1;
-                    last_col = Some(col);
-                }
-                _ => {
-                    self.runs.push((col, 1));
-                    self.deltas.push(delta);
-                    last_col = Some(col);
-                }
-            }
-        }
-    }
-
-    /// Whether the last [`rebuild`](Self::rebuild) left anything to patch
-    /// (a row whose edits all cancelled to zero lands here).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
-
-    /// Apply `H[k,c] += a_row[k]·Δ_c mod 2^32` for every touched column
-    /// `c`, sweeping the hint once.
-    ///
-    /// # Complexity
-    ///
-    /// `O(touched_columns·a_row.len())`, over `a_row.len()·(run count)`
-    /// contiguous slices.
-    pub(crate) fn apply(&self, a_row: &[u32], hint: &mut [u32], hint_row_width: usize) {
-        debug_assert_eq!(hint.len(), a_row.len() * hint_row_width);
-        for (k, &aik) in a_row.iter().enumerate() {
-            let h_row = &mut hint[k * hint_row_width..(k + 1) * hint_row_width];
-            let mut fed = 0;
-            for &(start, len) in &self.runs {
-                let dst = &mut h_row[start..start + len];
-                let src = &self.deltas[fed..fed + len];
-                for (h, &delta) in dst.iter_mut().zip(src) {
-                    *h = h.wrapping_add(aik.wrapping_mul(delta));
-                }
-                fed += len;
-            }
-        }
-    }
 }
 
 /// Apply `deltas` to `hint` in place: `H[:,col(j,κ)] += γ·A[:,row(j)]` for
@@ -222,23 +120,41 @@ pub fn patch_hint<S: LweScheme>(
         }
     }
 
-    let mut by_row: BTreeMap<u32, Vec<(u32, i32)>> = BTreeMap::new();
-    for d in deltas {
-        let row = params.layout().row(d.record);
-        let col = params.layout().col(d.record, d.cell);
-        by_row.entry(row).or_default().push((col, d.delta));
-    }
+    // (col, row, γ), sorted by (col, row): duplicates of one (record,
+    // cell) -- equivalently, one exact (row, col) pair -- become adjacent,
+    // and consecutive deltas sharing a column keep `H^T[col]` hot even
+    // when they come from different rows (module docs).
+    let mut mapped: Vec<(u32, u32, i32)> = deltas
+        .iter()
+        .map(|d| {
+            (
+                params.layout().col(d.record, d.cell),
+                params.layout().row(d.record),
+                d.delta,
+            )
+        })
+        .collect();
+    mapped.sort_unstable_by_key(|&(col, row, _)| (col, row));
 
-    let cols = params.layout().cols() as usize;
+    let n = params.config().lwe_dim() as usize;
     let hint_data = hint.data_mut();
-    let mut touched = TouchedRuns::new();
-    for (row, cells) in by_row {
-        touched.rebuild(&cells);
-        if touched.is_empty() {
-            continue;
+    let mut i = 0;
+    while i < mapped.len() {
+        let (col, row, first_delta) = mapped[i];
+        let mut sum = first_delta as u32;
+        let mut j = i + 1;
+        while j < mapped.len() && mapped[j].0 == col && mapped[j].1 == row {
+            sum = sum.wrapping_add(mapped[j].2 as u32);
+            j += 1;
         }
-        let a_row = a.row(row);
-        touched.apply(a_row, hint_data, cols);
+        if sum != 0 {
+            let a_row = a.row(row);
+            let h_col = &mut hint_data[col as usize * n..(col as usize + 1) * n];
+            for (h, &aik) in h_col.iter_mut().zip(a_row) {
+                *h = h.wrapping_add(aik.wrapping_mul(sum));
+            }
+        }
+        i = j;
     }
     Ok(())
 }
@@ -246,86 +162,155 @@ pub fn patch_hint<S: LweScheme>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Layout;
+    use crate::pir::{Database, LweConfig, compute_hint, expand_public_matrix};
+    use crate::scheme::Frodo;
 
-    /// Reference: the formula executed literally, one column at a time.
-    fn oracle(cells: &[(u32, i32)], a_row: &[u32], hint: &mut [u32], hint_row_width: usize) {
-        for &(col, delta) in cells {
-            if delta == 0 {
-                continue;
-            }
-            for (k, &aik) in a_row.iter().enumerate() {
-                let idx = k * hint_row_width + col as usize;
-                hint[idx] = hint[idx].wrapping_add(aik.wrapping_mul(delta as u32));
+    /// Reference: apply every delta's Eq. (2) update literally and
+    /// independently, one at a time, with no sorting or merging.
+    fn oracle<S: LweScheme>(
+        params: &PublicParams<S>,
+        a: &PublicMatrix,
+        hint: &mut Hint,
+        deltas: &[CellDelta],
+    ) {
+        let n = params.config().lwe_dim() as usize;
+        for d in deltas {
+            let row = params.layout().row(d.record);
+            let col = params.layout().col(d.record, d.cell) as usize;
+            let a_row = a.row(row);
+            let h_col = &mut hint.data_mut()[col * n..(col + 1) * n];
+            for (h, &aik) in h_col.iter_mut().zip(a_row) {
+                *h = h.wrapping_add(aik.wrapping_mul(d.delta as u32));
             }
         }
     }
 
-    fn fixture(hint_row_width: usize, lwe_dim: usize) -> (Vec<u32>, Vec<u32>) {
-        let a_row: Vec<u32> = (0..lwe_dim)
-            .map(|k| (k as u32).wrapping_mul(2_654_435_761).wrapping_add(7))
-            .collect();
-        let hint: Vec<u32> = (0..lwe_dim * hint_row_width)
-            .map(|i| (i as u32).wrapping_mul(40_503))
-            .collect();
-        (a_row, hint)
+    /// `ℓ=2` (two records per row): record `i` and record `i+2` land in
+    /// different rows but can share a hint column, letting the test below
+    /// exercise "several rows share a column" directly.
+    fn fixture() -> (PublicParams<Frodo>, PublicMatrix, Hint) {
+        let layout = Layout::new(8, 3, 2).unwrap();
+        let config = LweConfig::new(12, 8).unwrap();
+        let db = Database::zeroed(layout);
+        let params = PublicParams::<Frodo>::new(config, layout, [9u8; 32]);
+        let matrix = expand_public_matrix(&params);
+        let hint = compute_hint(&params, &matrix, &db);
+        (params, matrix, hint)
     }
 
-    /// Coalescing must not change the arithmetic: contiguous runs, gaps,
-    /// duplicates, zero deltas, negative deltas, and unsorted input all
-    /// reproduce the literal per-column formula bit for bit.
+    /// `patch_hint`'s sort/merge/axpy pipeline agrees with the literal,
+    /// unsorted, unmerged Eq. (2) formula: duplicates of one cell (merge),
+    /// a batch summing to zero (skipped, `hint` untouched by it), several
+    /// distinct rows sharing one hint column (`ℓ=2`: records `0` and `2`
+    /// both map to column `1`), and cells spread over every row.
     #[test]
-    fn touched_runs_matches_literal_formula() {
-        let (w, n) = (32usize, 8usize);
-        let cases: &[&[(u32, i32)]] = &[
-            &[(3, 5)],
-            &[(3, 5), (4, -9), (5, 1)],
-            &[(0, 3), (1, 4), (17, -2), (18, 8)],
-            &[(9, 7), (9, -2), (9, 4)],
-            &[(6, 0), (7, 3), (8, 0)],
-            &[(20, -1), (2, 6), (21, 3), (3, -4)],
-            &[(31, i32::MIN)],
-            &[(5, 0)],
+    fn patch_hint_matches_literal_formula() {
+        let cases: &[&[CellDelta]] = &[
+            &[CellDelta {
+                record: 0,
+                cell: 0,
+                delta: 5,
+            }],
+            // Duplicates of one cell: merge to a net nonzero delta.
+            &[
+                CellDelta {
+                    record: 1,
+                    cell: 2,
+                    delta: 5,
+                },
+                CellDelta {
+                    record: 1,
+                    cell: 2,
+                    delta: 9,
+                },
+                CellDelta {
+                    record: 1,
+                    cell: 2,
+                    delta: -3,
+                },
+            ],
+            // A batch summing to zero: skipped entirely.
+            &[
+                CellDelta {
+                    record: 2,
+                    cell: 0,
+                    delta: 40,
+                },
+                CellDelta {
+                    record: 2,
+                    cell: 0,
+                    delta: -40,
+                },
+            ],
+            // record 0 and record 2 both map to column 1 ((0%2)*3+1 =
+            // (2%2)*3+1 = 1) but different rows (row(0)=0, row(2)=1): two
+            // distinct axpy contributions land in the same hint column.
+            &[
+                CellDelta {
+                    record: 0,
+                    cell: 1,
+                    delta: 6,
+                },
+                CellDelta {
+                    record: 2,
+                    cell: 1,
+                    delta: -11,
+                },
+            ],
+            // Cells spread over every row of the 8-record, ℓ=2 layout.
+            &[
+                CellDelta {
+                    record: 0,
+                    cell: 0,
+                    delta: 1,
+                },
+                CellDelta {
+                    record: 1,
+                    cell: 1,
+                    delta: 2,
+                },
+                CellDelta {
+                    record: 2,
+                    cell: 2,
+                    delta: 3,
+                },
+                CellDelta {
+                    record: 3,
+                    cell: 0,
+                    delta: -4,
+                },
+                CellDelta {
+                    record: 4,
+                    cell: 1,
+                    delta: 5,
+                },
+                CellDelta {
+                    record: 5,
+                    cell: 2,
+                    delta: -6,
+                },
+                CellDelta {
+                    record: 6,
+                    cell: 0,
+                    delta: 7,
+                },
+                CellDelta {
+                    record: 7,
+                    cell: 1,
+                    delta: i32::MIN,
+                },
+            ],
         ];
-        for cells in cases {
-            let (a_row, hint0) = fixture(w, n);
-            let mut got = hint0.clone();
-            let mut want = hint0;
 
-            let mut runs = TouchedRuns::new();
-            runs.rebuild(cells);
-            if !runs.is_empty() {
-                runs.apply(&a_row, &mut got, w);
-            }
-            oracle(cells, &a_row, &mut want, w);
+        for deltas in cases {
+            let (params, matrix, mut got) = fixture();
+            patch_hint(&params, &matrix, &mut got, deltas).unwrap();
 
-            assert_eq!(got, want, "diverged on {cells:?}");
+            let (_, _, mut want) = fixture();
+            oracle(&params, &matrix, &mut want, deltas);
+
+            assert_eq!(got.as_slice(), want.as_slice(), "diverged on {deltas:?}");
         }
-    }
-
-    #[test]
-    fn touched_runs_rebuild_clears_previous_row() {
-        let (w, n) = (16usize, 4usize);
-        let (a_row, hint0) = fixture(w, n);
-        let mut runs = TouchedRuns::new();
-
-        runs.rebuild(&[(0, 5), (1, 6), (2, 7)]);
-        let mut scratch = hint0.clone();
-        runs.apply(&a_row, &mut scratch, w);
-
-        let second: &[(u32, i32)] = &[(9, -3)];
-        runs.rebuild(second);
-        let mut got = hint0.clone();
-        runs.apply(&a_row, &mut got, w);
-
-        let mut want = hint0;
-        oracle(second, &a_row, &mut want, w);
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn touched_runs_all_zero_row_is_empty() {
-        let mut runs = TouchedRuns::new();
-        runs.rebuild(&[(1, 0), (2, 0)]);
-        assert!(runs.is_empty());
     }
 }
