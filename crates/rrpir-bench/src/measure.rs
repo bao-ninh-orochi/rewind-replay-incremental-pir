@@ -255,11 +255,15 @@ fn time_batch_pooled<I, T>(
     }
     let mut outputs = Vec::with_capacity(k as usize);
     let t0 = Instant::now();
-    for input in inputs {
+    // `drain`, not `for input in inputs`: consuming the Vec by value would
+    // free its (now empty) buffer when the loop ends, inside the timed
+    // region; draining keeps that buffer alive until after `dt`.
+    for input in inputs.drain(..) {
         outputs.push(op(input));
     }
     let dt = t0.elapsed();
     black_box(outputs);
+    drop(inputs);
     dt.as_nanos()
 }
 
