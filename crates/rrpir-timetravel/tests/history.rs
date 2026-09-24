@@ -83,3 +83,32 @@ fn one_query_reads_every_version() {
         assert_eq!(got, oracle.at(t, record), "t={t}");
     }
 }
+
+/// `replay_to` is exactly step 4 of `finish_as_of`: given the record's
+/// value at the pin (`read_at_pin`), it lands on the same value as
+/// `finish_as_of` at every retained version, and rejects a malformed
+/// caller-supplied input with a typed error instead of panicking.
+#[test]
+fn replay_to_matches_finish_as_of_and_rejects_bad_input() {
+    let (server, mut tt, oracle) = history_setup();
+    let mut rng = ChaCha20Rng::from_seed([34u8; 32]);
+    let record = 2u32;
+    let pending = tt.inner_mut().query(record, &mut rng).unwrap();
+    let ans = server.answer(pending.query()).unwrap();
+    let v_pin = tt.inner().read_at_pin(&pending, &ans).unwrap();
+
+    for t in tt.reach() {
+        let stepped = tt.replay_to(record, &v_pin, t).unwrap();
+        assert_eq!(
+            stepped,
+            tt.finish_as_of(&pending, &ans, t).unwrap(),
+            "t={t}"
+        );
+        assert_eq!(stepped, oracle.at(t, record).to_vec(), "t={t}");
+    }
+
+    let short = &v_pin[..v_pin.len() - 1];
+    assert!(tt.replay_to(record, short, oracle.version()).is_err());
+    assert!(tt.replay_to(NUM_RECORDS, &v_pin, oracle.version()).is_err());
+    assert!(tt.replay_to(record, &v_pin, oracle.version() + 1).is_err());
+}
