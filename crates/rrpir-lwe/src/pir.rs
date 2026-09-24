@@ -5,10 +5,13 @@
 // reshape (`k`, `reshape_rows`, `reshape_row_width`) are replaced by one
 // `Layout` (`crate::layout`), so `compute_hint`/`answer`/`recover` are
 // each written once instead of twice; `recover` reads only `cols(i)` via
-// `matvec_accumulate_window` instead of decoding the whole row and
-// slicing afterward (IKPIR's `client_decode` always materializes the full
-// row); the query-vector loop from IKPIR's `sample_slot` is factored out
-// as `expand_query_vector`, shared with `prepared::prepare`.
+// `column_dot_accumulate` (S9: column-major `H`, so a column window is a
+// contiguous sub-range with no separate windowed kernel needed) instead of
+// decoding the whole row and slicing afterward (IKPIR's `client_decode`
+// always materializes the full row); `compute_hint` accumulates directly
+// into column-major storage (S9), unlike IKPIR's row-major hint; the
+// query-vector loop from IKPIR's `sample_slot` is factored out as
+// `expand_query_vector`, shared with `prepared::prepare`.
 
 //! `Setup` / `Query` / `Answer` / `Recover` (paper Fig. 3, §4.1) — the one
 //! engine both `Frodo` and `Simple` instantiate.
@@ -34,6 +37,13 @@
 //!   every `ℓ` (proved in [`crate::layout`]'s module docs),
 //!   `Database::from_records` is a plain slice copy — no reshape code
 //!   exists in this crate.
+//! - **`Hint` is `H` stored column-major** (S9): `ω` contiguous `n`-entry
+//!   columns, rather than `n` contiguous `ω`-entry rows. Every operation on
+//!   `H` either writes or reads whole columns — [`crate::patch_hint`]'s
+//!   Eq. (2) update moves one column per changed cell, [`recover`] reads
+//!   the `w` columns `cols(i)`, [`crate::prepared::prepare`]'s `c=s·H`
+//!   reads all `ω` — and none ever needs a *row* of `H`, so this transpose
+//!   makes every one of them a contiguous access with nothing to lose.
 //! - **One generic implementation.** `setup`/`query`/`answer`/`recover`
 //!   are written once, parameterised by `S: LweScheme`; `Frodo`
 //!   (`ℓ=1`) and `Simple` (`ℓ>1`, packing several records per row) are
@@ -55,7 +65,9 @@
 //! - [`crate::layout`] — `Layout`, the `ρ×ω` shape.
 //! - [`crate::scheme`] — `LweScheme`, `Frodo`, `Simple`.
 //! - `sampler` (crate-internal) — matrix expansion and secret/error sampling.
-//! - `matvec` (crate-internal) — the accumulate kernels `answer`/`recover` use.
+//! - `matvec` (crate-internal) — `matvec_accumulate` (`answer`'s row-major
+//!   `D`) and `column_dot_accumulate` (`recover`'s and `prepare`'s
+//!   column-major `H`).
 //! - [`crate::prepared`] — the precomputed-query variant of this module's
 //!   algorithms (FrodoPIR Fig. 1).
 //! - [`crate::patch`] — the entry-level hint patch (Eq. (2)).
@@ -63,7 +75,7 @@
 use crate::arith;
 use crate::error::LweError;
 use crate::layout::Layout;
-use crate::matvec::{matvec_accumulate, matvec_accumulate_window};
+use crate::matvec::{column_dot_accumulate, matvec_accumulate};
 use crate::noise;
 use crate::parallel;
 use crate::sampler;
@@ -386,7 +398,11 @@ impl Database {
     }
 }
 
-/// The hint `H = A·D ∈ Z_q^{n×ω}` (paper §4.1), row-major.
+/// The hint `H = A·D ∈ Z_q^{n×ω}` (paper §4.1), stored **column-major**
+/// (S9): `as_slice()[j·n+k] = H[k][j]`, so column `j` is the contiguous
+/// slice `[j·n,(j+1)·n)`. See the module docs for why (Eq. (2) writes one
+/// column per changed cell, `recover` reads `w` columns, neither ever
+/// reads a row).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hint {
     data: Vec<u32>,
@@ -405,9 +421,27 @@ impl Hint {
         self.cols
     }
 
-    /// The flat row-major `n×ω` buffer.
+    /// The flat **column-major** buffer: `ω` columns of `n` entries each,
+    /// `as_slice()[j·n+k] = H[k][j]` (S9).
     pub fn as_slice(&self) -> &[u32] {
         &self.data
+    }
+
+    /// Column `j` (`H[:,j]`, length `n`): the entries [`crate::patch_hint`]'s
+    /// Eq. (2) update writes for one changed cell, and the entries
+    /// [`recover`] reads for one output cell — always contiguous, which is
+    /// the point of storing `H` column-major (see the module docs).
+    ///
+    /// # Constraints
+    ///
+    /// Panics if `j >= self.cols()` — an internal invariant every caller in
+    /// this crate upholds by deriving `j` from the same validated
+    /// [`crate::Layout`] the hint was built from (the same convention
+    /// `PublicMatrix::row` uses for row indices).
+    pub fn column(&self, j: u32) -> &[u32] {
+        let n = self.lwe_dim as usize;
+        let start = j as usize * n;
+        &self.data[start..start + n]
     }
 
     /// Mutable access to the flat buffer — used by [`crate::patch_hint`].
@@ -555,8 +589,13 @@ pub fn expand_public_matrix_parallel<S: LweScheme>(params: &PublicParams<S>) -> 
     PublicMatrix { a_t, rows, lwe_dim }
 }
 
-/// `H[k][x] = Σ_r A^T[r][k]·D[r][x]` (paper §4.1: `H = A·D`),
-/// single-threaded reference.
+/// `H[k][x] = Σ_r A^T[r][k]·D[r][x]` (paper §4.1: `H = A·D`), accumulated
+/// directly into [`Hint`]'s column-major storage (S9): for each database
+/// row `r` and each column `j`, `H^T[j][:] += D[r][j]·A^T[r][:]`, a
+/// contiguous `n`-entry axpy. The `r`-outer loop order matches the
+/// row-major kernel this replaces, so every output entry accumulates the
+/// same terms in the same order — the values are exactly `A·D`, only the
+/// storage is transposed. Single-threaded reference.
 ///
 /// # Complexity
 ///
@@ -578,17 +617,17 @@ pub fn compute_hint<S: LweScheme>(
         "database has too few cells for this layout"
     );
 
+    // Column-major: `data[j*n+k] = H[k][j]`.
     let mut data = vec![0u32; n * cols];
     let a_t = a.as_slice();
     let cells = db.cells();
     for r in 0..rows {
         let a_row = &a_t[r * n..(r + 1) * n];
         let d_row = &cells[r * cols..(r + 1) * cols];
-        for k in 0..n {
-            let aik = a_row[k];
-            let h_row = &mut data[k * cols..(k + 1) * cols];
-            for j in 0..cols {
-                h_row[j] = h_row[j].wrapping_add(aik.wrapping_mul(d_row[j]));
+        for (j, &dij) in d_row.iter().enumerate() {
+            let h_col = &mut data[j * n..(j + 1) * n];
+            for (h, &aik) in h_col.iter_mut().zip(a_row) {
+                *h = h.wrapping_add(aik.wrapping_mul(dij));
             }
         }
     }
@@ -600,9 +639,10 @@ pub fn compute_hint<S: LweScheme>(
 }
 
 /// Multi-threaded twin of [`compute_hint`] — bit-identical output
-/// (tested): `H` splits into disjoint row bands, each worker running the
-/// reference's `r,k,j` loop nest restricted to its band, so every output
-/// cell accumulates the same terms in the same order as the reference.
+/// (tested): `H` splits into disjoint **column** bands (S9: column-major
+/// storage), each worker running the reference's `r,j,k` loop nest
+/// restricted to its band, so every output entry accumulates the same
+/// terms in the same order as the reference.
 ///
 /// Falls back to [`compute_hint`] on a single core or below the
 /// crate-internal `parallel::PAR_MIN_HINT_MACS` threshold.
@@ -629,21 +669,24 @@ pub fn compute_hint_parallel<S: LweScheme>(
         "database has too few cells for this layout"
     );
 
+    // Column-major: `data[j*n+k] = H[k][j]`. Bands are whole columns
+    // (`unit = n`), so each worker owns a disjoint, contiguous run of
+    // columns — the column-major analogue of the old row-band split.
     let mut data = vec![0u32; n * cols];
     let a_t = a.as_slice();
     let cells = db.cells();
-    let chunk = parallel::balanced_chunk_len(data.len(), cols, threads);
+    let chunk = parallel::balanced_chunk_len(data.len(), n, threads);
     parallel::par_chunks_mut(&mut data, chunk, |offset, band| {
-        let k0 = offset / cols;
-        debug_assert_eq!(band.len() % cols, 0, "band must be whole hint rows");
-        let band_rows = band.len() / cols;
+        let j0 = offset / n;
+        debug_assert_eq!(band.len() % n, 0, "band must be whole hint columns");
+        let band_cols = band.len() / n;
         for r in 0..rows {
-            let a_row = &a_t[r * n + k0..r * n + k0 + band_rows];
-            let d_row = &cells[r * cols..(r + 1) * cols];
-            for (k, &aik) in a_row.iter().enumerate() {
-                let h_row = &mut band[k * cols..(k + 1) * cols];
-                for j in 0..cols {
-                    h_row[j] = h_row[j].wrapping_add(aik.wrapping_mul(d_row[j]));
+            let a_row = &a_t[r * n..(r + 1) * n];
+            let d_row = &cells[r * cols + j0..r * cols + j0 + band_cols];
+            for (j, &dij) in d_row.iter().enumerate() {
+                let h_col = &mut band[j * n..(j + 1) * n];
+                for (h, &aik) in h_col.iter_mut().zip(a_row) {
+                    *h = h.wrapping_add(aik.wrapping_mul(dij));
                 }
             }
         }
@@ -727,7 +770,9 @@ pub fn answer(db: &Database, q: &Query) -> Result<Answer, LweError> {
 /// `Recover(hint,st,ans) → v` (paper Fig. 3): `v = ⌊(ans - s·H)[cols(i)]⌉_p`.
 ///
 /// Reads only the `w` columns `cols(i)`, cost `n·w` (paper §4.1) — never
-/// the whole `ω`-wide row.
+/// the whole `ω`-wide row. Since `H` is stored column-major (S9), those `w`
+/// columns are themselves a contiguous run, so this reads one contiguous
+/// slice rather than gathering `w` cells out of each of `n` rows.
 ///
 /// # Errors
 ///
@@ -771,9 +816,17 @@ pub fn recover<S: LweScheme>(
 
     let cols_range = params.layout().record_cols(st.index);
     let window = cols_range.start as usize..cols_range.end as usize;
+    let n = params.config().lwe_dim() as usize;
     let mut y = ans.as_slice()[window.clone()].to_vec();
     let neg_secret: Vec<u32> = st.secret.iter().map(|s| s.wrapping_neg()).collect();
-    matvec_accumulate_window(&mut y, hint.as_slice(), cols, window, &neg_secret);
+    // The window's columns are contiguous in the column-major hint too:
+    // columns `window.start..window.end` are exactly
+    // `hint.as_slice()[window.start*n..window.end*n]`.
+    column_dot_accumulate(
+        &mut y,
+        &hint.as_slice()[window.start * n..window.end * n],
+        &neg_secret,
+    );
 
     let pb = params.config().plaintext_bits();
     Ok(y.into_iter().map(|v| arith::round_q_to_p(v, pb)).collect())
@@ -783,6 +836,7 @@ pub fn recover<S: LweScheme>(
 mod tests {
     use super::*;
     use crate::scheme::Frodo;
+    use rand::SeedableRng;
 
     #[test]
     fn lwe_config_rejects_bad_inputs() {
@@ -896,5 +950,67 @@ mod tests {
                 got: layout.rows() as usize + 1
             }
         );
+    }
+
+    /// `recover`'s column-major-based decode (S9) equals what an
+    /// independent, from-scratch **row-major** computation of the same `H`
+    /// would give -- end-to-end proof that the storage transpose changes
+    /// no value. `tests/hint.rs` pins `hint.as_slice()` itself against a
+    /// row-major naive `H`; this instead carries that naive `H` through
+    /// `recover`'s subtract-and-round, which only a same-module test can
+    /// do (it needs `st.secret`, private outside this crate).
+    ///
+    /// `ℓ=2` so `cols(i)` is a proper sub-window (3 of 6 columns), not the
+    /// whole row.
+    #[test]
+    fn recover_matches_naive_row_major_hint() {
+        let layout = Layout::new(7, 3, 2).unwrap();
+        let lwe_dim = 10u32;
+        let config = LweConfig::new(lwe_dim, 8).unwrap();
+        let records: Vec<u32> = (0..21u32).map(|x| (x * 5 + 2) % 200).collect();
+        let db = Database::from_records(layout, &records, 8).unwrap();
+        let dep = setup::<Frodo>(config, db, [0x21; 32]).unwrap();
+
+        let index = 4u32;
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed([0x22; 32]);
+        let (q, st) = query(&dep.params, &dep.matrix, index, &mut rng).unwrap();
+        let ans = answer(&dep.db, &q).unwrap();
+
+        // Independent row-major `H[k][j] = Σ_r A^T[r][k]·D[r][j]`, built
+        // from `dep.matrix`/`dep.db` directly -- not from
+        // `dep.hint.as_slice()`, which is column-major storage (S9).
+        let n = lwe_dim as usize;
+        let cols = layout.cols() as usize;
+        let rows = layout.rows() as usize;
+        let a_t = dep.matrix.as_slice();
+        let cells = dep.db.cells();
+        let mut h_naive = vec![0u32; n * cols];
+        for r in 0..rows {
+            for k in 0..n {
+                let aik = a_t[r * n + k];
+                for j in 0..cols {
+                    let idx = k * cols + j;
+                    h_naive[idx] = h_naive[idx].wrapping_add(aik.wrapping_mul(cells[r * cols + j]));
+                }
+            }
+        }
+
+        let window = layout.record_cols(index);
+        assert!(
+            (window.end - window.start) < layout.cols(),
+            "test setup must exercise a proper sub-window, not the whole row"
+        );
+        let expected: Vec<u32> = (window.start as usize..window.end as usize)
+            .map(|j| {
+                let mut y = ans.as_slice()[j];
+                for k in 0..n {
+                    y = y.wrapping_sub(st.secret[k].wrapping_mul(h_naive[k * cols + j]));
+                }
+                arith::round_q_to_p(y, config.plaintext_bits())
+            })
+            .collect();
+
+        let decoded = recover(&dep.params, &dep.hint, &st, &ans).unwrap();
+        assert_eq!(decoded, expected);
     }
 }

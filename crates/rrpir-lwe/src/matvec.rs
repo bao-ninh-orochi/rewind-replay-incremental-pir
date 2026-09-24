@@ -4,19 +4,20 @@
 // a naive loop bit for bit), except `block_pass`'s `q[..full].chunks_exact(R)`
 // is `as_chunks::<R>()` instead (this toolchain's
 // clippy::chunks_exact_to_as_chunks; same values, same order).
-// `matvec_accumulate_window` is new: it has no IKPIR equivalent, added so
-// `recover` can read only `cols(i)` (`w` columns) instead of decoding a
-// full `ω`-wide row and slicing afterwards.
+// `column_dot_accumulate` is new: it has no IKPIR equivalent. It replaces
+// this file's earlier `matvec_accumulate_window` (S9, hint column-major):
+// once `Hint` stores `H` as `ω` contiguous `n`-entry columns instead of `n`
+// contiguous `ω`-entry rows, a column *window* is already a contiguous
+// sub-range, so there is nothing left to "window" -- `recover` and
+// `prepare` both just fold `q` against a run of whole columns.
 
-//! Width-adaptive register-blocked accumulate matvec — the shared
-//! `acc += qᵀ·M mod 2³²` kernel behind the LWE hot loops, plus a windowed
-//! variant for reading a contiguous slice of columns.
+//! Width-adaptive register-blocked accumulate matvec for row-major `D`,
+//! plus a plain dot-product accumulate for column-major `H`.
 //!
 //! # Purpose
 //!
-//! [`crate::pir::answer`] (`ans = qu·D`) and [`crate::prepared::prepare`]
-//! (`c = s·H`) both fold a vector against every column of a row-major
-//! matrix. The naive loop
+//! [`crate::pir::answer`] (`ans = qu·D`) folds a vector against every
+//! column of the row-major database `D`. The naive loop
 //!
 //! ```text
 //! for i in rows { for j in width { acc[j] += q[i] * d[i][j] } }
@@ -27,12 +28,15 @@
 //! rows per pass, amortising the accumulator traffic and giving the
 //! autovectorizer `R` independent products to hide multiply latency.
 //!
-//! [`crate::pir::recover`] instead needs only `w` of a matrix's `ω`
-//! columns (paper §4.1: "Only the `w` columns of `cols(i)` are read (cost
-//! `n·w`), never the whole row"); [`matvec_accumulate_window`] is the same
-//! idea restricted to a contiguous column window, without the blocking
-//! (its `n·w` cost is already the paper's target, not a bottleneck worth
-//! tuning the way [`matvec_accumulate`]'s `Θ(ρ·ω)`/`Θ(n·ω)` passes are).
+//! [`crate::pir::Hint`] is the transposed shape: column-major, `ω`
+//! contiguous `n`-entry columns (S9). [`crate::pir::recover`] reads a
+//! contiguous run of `w` of them (paper §4.1: "only the `w` columns of
+//! `cols(i)` are read, cost `n·w`, never a whole row") and
+//! [`crate::prepared::prepare`] (`c = s·H`) reads all `ω`; either way each
+//! column is already its own contiguous vector, so [`column_dot_accumulate`]
+//! needs no blocking — it is one plain dot product per column, the thing
+//! `matvec_accumulate`'s blocking exists to *approximate* over a row-major
+//! matrix, done exactly.
 //!
 //! # Design / architecture
 //!
@@ -69,11 +73,10 @@
 //!
 //! # Related files
 //!
-//! - [`crate::pir`] — `answer`, `recover`, and the hint-precompute loop's
-//!   per-row accumulation are the callers.
-//! - [`crate::prepared`] — `prepare`'s `c = s·H`.
-
-use std::ops::Range;
+//! - [`crate::pir`] — `answer` (row-major `D`, via [`matvec_accumulate`])
+//!   and `recover` (column-major `H`, via [`column_dot_accumulate`]).
+//! - [`crate::prepared`] — `prepare`'s `c = s·H`, also via
+//!   [`column_dot_accumulate`].
 
 /// Fold `qᵀ · D` into `acc` (all arithmetic mod `2³²`).
 ///
@@ -155,50 +158,53 @@ fn block_pass<const R: usize>(acc: &mut [u32], d: &[u32], q: &[u32]) {
     }
 }
 
-/// Fold `qᵀ · M[:, window]` into `acc`, reading only a contiguous
-/// `window`-wide slice of each row of the conceptual `q.len() ×
-/// row_stride` matrix `m`.
+/// Fold a column-major matrix's columns against `q`: `acc[j] += <q,
+/// column_j>` for every column `j`, where `data` holds `acc.len()`
+/// contiguous columns of `q.len()` entries each.
 ///
-/// This is [`recover`](crate::pir::recover)'s optimization: `H` is
-/// `n × ω` (`row_stride = ω`), but decoding record `i` only ever needs the
-/// `w` columns `cols(i)`, so this reads `n·w` cells instead of `n·ω`.
+/// This is [`recover`](crate::pir::recover)'s and
+/// [`prepare`](crate::prepared::prepare)'s kernel against [`crate::pir::Hint`]
+/// (`H` stored column-major, S9): `recover` passes a sub-slice of
+/// [`Hint::as_slice`](crate::pir::Hint::as_slice) covering the `w` columns
+/// `cols(i)` (a column *window* is itself a contiguous run of columns, so
+/// no separate windowed variant is needed — just a shorter `data`);
+/// `prepare` passes the whole hint, all `ω` columns.
 ///
 /// # Arguments
 ///
-/// - `acc` — accumulator, length `window.len()`.
-/// - `m` — row-major matrix, `q.len()` rows of `row_stride` cells each.
-/// - `row_stride` — the *full* row width of `m` (`ω`, not `window.len()`).
-/// - `window` — the contiguous column range to read from every row.
-/// - `q` — one coefficient per row of `m`.
+/// - `acc` — accumulator, one cell per column; updated in place. Pass a
+///   zeroed buffer for a plain dot product per column.
+/// - `data` — column-major matrix; `data.len()` must equal `acc.len() *
+///   q.len()`.
+/// - `q` — one coefficient per row (the length of one column).
 ///
 /// # Constraints
 ///
-/// Debug-only assertions on shape consistency (`acc.len() ==
-/// window.len()`, `window.end <= row_stride`, `m.len() == q.len() *
-/// row_stride`) — an internal invariant of every caller in this crate,
-/// which always derives `window`/`row_stride` from a validated
-/// [`crate::Layout`].
+/// Debug-only assertion on the shape (`data.len() == acc.len() *
+/// q.len()`); every caller in this crate derives these lengths from the
+/// same validated [`crate::Layout`]/[`crate::pir::Hint`], so a mismatch
+/// here is an internal invariant violation, not caller input. An empty `q`
+/// is a no-op (guarded explicitly: `chunks_exact` would otherwise panic on
+/// a zero chunk size, even over an empty `data`).
 ///
 /// # Complexity
 ///
-/// `Θ(q.len()·window.len())` wrapping multiply-adds — no blocking, since
-/// callers only ever use this at `window.len() = w`, already the small
-/// side of the shapes this crate multiplies.
-pub(crate) fn matvec_accumulate_window(
-    acc: &mut [u32],
-    m: &[u32],
-    row_stride: usize,
-    window: Range<usize>,
-    q: &[u32],
-) {
-    debug_assert_eq!(acc.len(), window.len());
-    debug_assert!(window.end <= row_stride);
-    debug_assert_eq!(m.len(), q.len() * row_stride);
-    for (row, &qi) in m.chunks_exact(row_stride).zip(q) {
-        let slice = &row[window.clone()];
-        for (a, &cell) in acc.iter_mut().zip(slice) {
-            *a = a.wrapping_add(qi.wrapping_mul(cell));
+/// `Θ(acc.len()·q.len())` wrapping multiply-adds — no blocking: unlike
+/// [`matvec_accumulate`]'s row-major `D`, where the accumulator is
+/// revisited once per row (so amortising its traffic is the whole point),
+/// here every column is already a complete, contiguous dot product with
+/// its own scalar accumulator, so there is no traffic left to amortise.
+pub(crate) fn column_dot_accumulate(acc: &mut [u32], data: &[u32], q: &[u32]) {
+    debug_assert_eq!(data.len(), acc.len() * q.len());
+    if q.is_empty() {
+        return;
+    }
+    for (out, column) in acc.iter_mut().zip(data.chunks_exact(q.len())) {
+        let mut sum = *out;
+        for (&qi, &cell) in q.iter().zip(column) {
+            sum = sum.wrapping_add(qi.wrapping_mul(cell));
         }
+        *out = sum;
     }
 }
 
@@ -290,34 +296,9 @@ mod tests {
         assert_eq!(acc, [7, 8]);
     }
 
-    /// `matvec_accumulate_window` on the full-width window agrees with
-    /// `matvec_accumulate`, and on a proper sub-window agrees with
-    /// slicing the naive loop's *full* output afterwards (i.e. it is not
-    /// merely "consistent with itself" but computes the same numbers a
-    /// full decode-then-slice would).
-    #[test]
-    fn windowed_matches_full_then_slice() {
-        let (n, width) = (12usize, 37usize);
-        let mut d = vec![0u32; n * width];
-        let mut q = vec![0u32; n];
-        fill_pseudorandom(&mut d, 0xAAAA_5555);
-        fill_pseudorandom(&mut q, 0x5555_AAAA);
-
-        let mut full = vec![0u32; width];
-        naive(&mut full, &d, &q);
-
-        for (start, len) in [(0usize, width), (0, 5), (10, 8), (width - 1, 1)] {
-            let window = start..start + len;
-            let mut windowed = vec![0u32; len];
-            matvec_accumulate_window(&mut windowed, &d, width, window.clone(), &q);
-            assert_eq!(windowed, full[window], "start={start} len={len}");
-        }
-    }
-
     proptest! {
-        /// Property-test companion: random shapes and windows, always
-        /// agreeing with the naive full computation restricted to the
-        /// window.
+        /// Property-test companion: random shapes, always agreeing with
+        /// the naive full computation.
         #[test]
         fn blocked_equals_naive(
             n in 1usize..40,
@@ -334,11 +315,125 @@ mod tests {
             naive(&mut expected, &d, &q);
             let mut got = vec![0u32; width];
             matvec_accumulate(&mut got, &d, &q);
-            prop_assert_eq!(got, expected.clone());
+            prop_assert_eq!(got, expected);
+        }
+    }
 
-            let mut windowed = vec![0u32; width];
-            matvec_accumulate_window(&mut windowed, &d, width, 0..width, &q);
-            prop_assert_eq!(windowed, expected);
+    /// Reference for [`column_dot_accumulate`]: the same fold, written as a
+    /// plain nested loop with no chunking, so the two can diverge only on
+    /// a chunking bug (off-by-one, wrong stride), not on the arithmetic.
+    fn naive_column_dot(acc: &mut [u32], data: &[u32], q: &[u32]) {
+        let n = q.len();
+        if n == 0 {
+            return;
+        }
+        for j in 0..acc.len() {
+            for k in 0..n {
+                acc[j] = acc[j].wrapping_add(q[k].wrapping_mul(data[j * n + k]));
+            }
+        }
+    }
+
+    /// Every shape (including `n=1` and widths that do not divide evenly
+    /// into any particular block size — column-dot has no blocking to
+    /// straddle, but the chunking itself still has an edge at the last
+    /// column) agrees with [`naive_column_dot`] bit for bit.
+    #[test]
+    fn column_dot_accumulate_matches_naive_across_shapes() {
+        let shapes = [
+            (1usize, 1usize),
+            (1, 7),
+            (7, 1),
+            (3, 5),
+            (16, 29),
+            (129, 3),
+            (5, 2049),
+            (17, 11),
+        ];
+        for (n, cols) in shapes {
+            let mut data = vec![0u32; n * cols];
+            let mut q = vec![0u32; n];
+            fill_pseudorandom(&mut data, 0x5EED_0000 ^ ((n as u32) << 12) ^ cols as u32);
+            fill_pseudorandom(&mut q, 0xC0DE_0000 | n as u32);
+
+            let mut expected = vec![0u32; cols];
+            naive_column_dot(&mut expected, &data, &q);
+            let mut got = vec![0u32; cols];
+            column_dot_accumulate(&mut got, &data, &q);
+            assert_eq!(got, expected, "mismatch at n={n} cols={cols}");
+        }
+    }
+
+    #[test]
+    fn column_dot_accumulate_accumulates_in_place() {
+        let (n, cols) = (10usize, 6usize);
+        let mut data = vec![0u32; n * cols];
+        let mut q = vec![0u32; n];
+        fill_pseudorandom(&mut data, 0x2468_ACE0);
+        fill_pseudorandom(&mut q, 0x1357_9BDF);
+
+        let mut base = vec![0u32; cols];
+        fill_pseudorandom(&mut base, 0xF0F0_0F0F);
+
+        let mut expected = base.clone();
+        naive_column_dot(&mut expected, &data, &q);
+        let mut got = base;
+        column_dot_accumulate(&mut got, &data, &q);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn column_dot_accumulate_empty_q_is_noop() {
+        let mut acc = [3u32, 4, 5];
+        column_dot_accumulate(&mut acc, &[], &[]);
+        assert_eq!(acc, [3, 4, 5]);
+    }
+
+    /// A column *window* (S9's replacement for the old windowed matvec) is
+    /// just a contiguous sub-range of columns: calling
+    /// `column_dot_accumulate` on `data[start*n..end*n]` must agree with
+    /// slicing the full computation's output afterwards.
+    #[test]
+    fn column_dot_accumulate_on_a_column_range_matches_full_then_slice() {
+        let (n, cols) = (9usize, 20usize);
+        let mut data = vec![0u32; n * cols];
+        let mut q = vec![0u32; n];
+        fill_pseudorandom(&mut data, 0xAAAA_5555);
+        fill_pseudorandom(&mut q, 0x5555_AAAA);
+
+        let mut full = vec![0u32; cols];
+        naive_column_dot(&mut full, &data, &q);
+
+        for (start, len) in [(0usize, cols), (0, 5), (10, 8), (cols - 1, 1)] {
+            let mut windowed = vec![0u32; len];
+            column_dot_accumulate(&mut windowed, &data[start * n..(start + len) * n], &q);
+            assert_eq!(
+                windowed,
+                full[start..start + len],
+                "start={start} len={len}"
+            );
+        }
+    }
+
+    proptest! {
+        /// Property-test companion to `column_dot_accumulate_matches_naive_across_shapes`.
+        #[test]
+        fn column_dot_accumulate_equals_naive(
+            n in 1usize..40,
+            cols in 1usize..300,
+            seed_d in any::<u32>(),
+            seed_q in any::<u32>(),
+        ) {
+            let mut data = vec![0u32; n * cols];
+            let mut q = vec![0u32; n];
+            fill_pseudorandom(&mut data, seed_d | 1);
+            fill_pseudorandom(&mut q, seed_q | 1);
+
+            let mut expected = vec![0u32; cols];
+            naive_column_dot(&mut expected, &data, &q);
+            let mut got = vec![0u32; cols];
+            column_dot_accumulate(&mut got, &data, &q);
+            prop_assert_eq!(got, expected);
         }
     }
 }

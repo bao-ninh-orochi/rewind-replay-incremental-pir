@@ -56,7 +56,7 @@
 
 use crate::arith;
 use crate::error::LweError;
-use crate::matvec::matvec_accumulate;
+use crate::matvec::column_dot_accumulate;
 use crate::patch::CellDelta;
 use crate::pir::{Answer, Hint, PublicMatrix, PublicParams, Query, expand_query_vector};
 use crate::scheme::LweScheme;
@@ -106,7 +106,9 @@ pub fn prepare<S: LweScheme, R: rand::CryptoRng + ?Sized>(
 
     let b0 = expand_query_vector(a, &secret, &error);
     let mut c = vec![0u32; hint.cols() as usize];
-    matvec_accumulate(&mut c, hint.as_slice(), &secret);
+    // `hint.as_slice()` is column-major (S9): `ω` columns of `n` entries,
+    // exactly `column_dot_accumulate`'s shape, with one column per `c[j]`.
+    column_dot_accumulate(&mut c, hint.as_slice(), &secret);
 
     PreparedQuery { error, b0, c }
 }
@@ -223,8 +225,74 @@ pub fn repair_prepared<S: LweScheme>(
     }
 }
 
-// Tested in `crates/rrpir-lwe/tests/prepared.rs` (behavioral equivalence
-// with on-the-fly `query`/`recover`, both schemes) and
-// `crates/rrpir-lwe/tests/validation.rs` (the `LweError` path) — both use
-// only this module's public API, so there is nothing left to unit-test
-// here that those do not already cover.
+// Also tested in `crates/rrpir-lwe/tests/prepared.rs` (behavioral
+// equivalence with on-the-fly `query`/`recover`, both schemes) and
+// `crates/rrpir-lwe/tests/validation.rs` (the `LweError` path), both of
+// which use only this module's public API.
+
+#[cfg(test)]
+mod tests {
+    //! `prepare`'s `c = s·H` pinned against an independent, from-scratch
+    //! **row-major** computation of the same `H` -- proves S9's
+    //! column-major storage is consistent with the paper's math (`c[j] =
+    //! <s, H[:,j]>`) end to end. `c` is a private field, so only a
+    //! same-module test can check its exact value; the integration tests
+    //! above only observe it indirectly, through `recover_prepared`'s
+    //! rounded decode.
+
+    use super::*;
+    use crate::layout::Layout;
+    use crate::pir::{Database, LweConfig, compute_hint, expand_public_matrix};
+    use crate::scheme::Frodo;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn prepare_c_matches_naive_row_major_hint() {
+        let layout = Layout::new(9, 4, 1).unwrap();
+        let lwe_dim = 11u32;
+        let config = LweConfig::new(lwe_dim, 8).unwrap();
+        let records: Vec<u32> = (0..36u32).map(|x| (x * 7 + 1) % 200).collect();
+        let db = Database::from_records(layout, &records, 8).unwrap();
+        let params = PublicParams::<Frodo>::new(config, layout, [0x44; 32]);
+        let matrix = expand_public_matrix(&params);
+        let hint = compute_hint(&params, &matrix, &db);
+
+        // Reconstruct the secret `prepare` will sample: same scheme, same
+        // seed, same call order (`sample_secret` then `sample_error`, see
+        // `prepare` above) -- so an identically-seeded RNG yields the same
+        // `s` independently of `prepare`'s own (separately seeded) call.
+        let seed = [0x77u8; 32];
+        let mut secret = vec![0u32; lwe_dim as usize];
+        Frodo::sample_secret(&mut ChaCha20Rng::from_seed(seed), &mut secret);
+
+        // Independent row-major `H[k][j] = Σ_r A^T[r][k]·D[r][j]`, built
+        // from `matrix`/`db` directly -- not from `hint.as_slice()`, which
+        // is column-major storage (S9).
+        let n = lwe_dim as usize;
+        let cols = layout.cols() as usize;
+        let rows = layout.rows() as usize;
+        let a_t = matrix.as_slice();
+        let cells = db.cells();
+        let mut h_naive = vec![0u32; n * cols];
+        for r in 0..rows {
+            for k in 0..n {
+                let aik = a_t[r * n + k];
+                for j in 0..cols {
+                    let idx = k * cols + j;
+                    h_naive[idx] = h_naive[idx].wrapping_add(aik.wrapping_mul(cells[r * cols + j]));
+                }
+            }
+        }
+        let c_expected: Vec<u32> = (0..cols)
+            .map(|j| {
+                (0..n).fold(0u32, |acc, k| {
+                    acc.wrapping_add(secret[k].wrapping_mul(h_naive[k * cols + j]))
+                })
+            })
+            .collect();
+
+        let prepared = prepare(&params, &matrix, &hint, &mut ChaCha20Rng::from_seed(seed));
+        assert_eq!(prepared.c, c_expected);
+    }
+}
