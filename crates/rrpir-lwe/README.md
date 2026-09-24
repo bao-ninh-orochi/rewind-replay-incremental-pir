@@ -19,7 +19,12 @@ seed and stored transposed as [`PublicMatrix`](crate::PublicMatrix) (row
 invalidates rows already expanded (Remark 5.3). The database `D ∈
 [0,p)^{ρ×ω}` is [`Database`](crate::Database), flat row-major, with `ℓ`
 records packed per row (`ℓ=1` for `Frodo`; `ℓ=max(1,round(√(N̂/w)))` for
-`Simple`, keeping `D` near square) — see [`Layout`](crate::Layout).
+`Simple`, keeping `D` near square) — see [`Layout`](crate::Layout). The
+hint `H = A·D ∈ Z_q^{n×ω}` is [`Hint`](crate::Hint), stored the other way:
+**column-major**, `ω` columns of `n` entries each. The entry-level patch
+(Eq. (2)) writes one column per changed cell and `Recover` reads `w`
+columns per query — neither ever touches a *row* of `H` — so column-major
+is the layout that keeps both contiguous.
 
 ## Module map
 
@@ -29,7 +34,7 @@ records packed per row (`ℓ=1` for `Frodo`; `ℓ=max(1,round(√(N̂/w)))` for
 | `layout` | [`Layout`](crate::Layout) — the `ρ×ω` shape |
 | `scheme` | [`LweScheme`](crate::LweScheme) trait, `Frodo`, `Simple` |
 | `sampler` (internal) | public-matrix expansion, secret/error samplers |
-| `matvec` (internal) | the shared blocked accumulate kernel |
+| `matvec` (internal) | blocked accumulate (row-major `D`) and column-dot accumulate (column-major `H`) |
 | `parallel` (internal) | scoped-thread fan-out for `*_parallel` |
 | `noise` | noise-budget parameter selection |
 | `pir` | `LweConfig`, `PublicParams`, `Database`, `Hint`, `Query`, `Answer`, `setup`/`query`/`answer`/`recover` |

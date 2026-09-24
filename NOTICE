@@ -28,8 +28,11 @@ commit they were copied from. They are, in full:
     crates/rrpir-lwe/src/prepared.rs
         <- crates/ikpir-common/src/backend/frodo/backend.rs
         <- crates/ikpir-common/src/backend/simple/backend.rs
-    crates/rrpir-lwe/src/patch.rs
-        <- crates/ikpir-common/src/backend/patch.rs
 
 All at commit fcfb2b540c1cfa92c2de5ec818db3aa9fc817395. Each file's own
 header records exactly what changed from the source.
+
+crates/rrpir-lwe/src/patch.rs was previously ported from
+crates/ikpir-common/src/backend/patch.rs (same commit) but has since been
+rewritten for this crate's column-major hint layout (S9); no IKPIR-derived
+code remains in it, so it carries no `PORTED-FROM` header.
