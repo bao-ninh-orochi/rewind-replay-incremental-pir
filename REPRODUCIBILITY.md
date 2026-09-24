@@ -16,6 +16,14 @@ each step's expected wall-clock before it starts.
 
 ## Honesty notes (read these too)
 
+- **This run predates #16, #17, and #18 (S10).** Every figure below sourced from "the one full
+  paper-scale run" — the per-step wall-clock/peak-RSS/major-faults in "Per-ID reproduction" and
+  the peak-RSS list in "Memory" — is from the recorded run at commit `df0064c84954` (see
+  "Environment"): before the hint went column-major (#16), before four measurement-correctness
+  fixes including a dead per-bench database copy (#17), and before the Answer kernel's inlining
+  was pinned (#18/S10). They are kept only as rough run-length guidance and as a historical
+  record, not as current performance numbers. See "What changed since the recorded run" for what
+  to expect instead, and "Refreshing these numbers" for how the next run replaces them.
 - **These are development-machine numbers**, not the reference server's. The exact figures in
   this document, and any figure derived from them (e.g. a paper table drafted from
   `results/report/summary.md`), should be **re-measured on the reference server** before they
@@ -56,14 +64,23 @@ each step's expected wall-clock before it starts.
 
 ## Memory: what a step needs, and how this run was validated
 
-**Peak RSS per step** (measured, this machine): N0 7 MiB, **T1 8.61 GiB**, F1 3.05 GiB, F2
-4.97 GiB, T3 4.03 GiB, **T4 6.37 GiB**, T5 46 MiB, T6 3.38 GiB, report 7 MiB. T1 is the
-largest: at `simple-20` (`rho=omega=2^15`) it keeps two live `Database`+`PublicMatrix`+`Hint`
-sets at once (the pristine `base` and the server's own mutable `cloned`, ~4.3 GiB each) — an
-inherent requirement of the bench's design (the server needs a copy it can mutate, independent
-of `base`, which `patch_hint`'s shared-matrix measurements still reference), not a bug. A
-16 GiB development machine has headroom for this; a smaller machine should watch T1 and T4
-specifically.
+**Peak RSS per step** (historical — see "Honesty notes" above; measured, this machine, before
+#17's fix below): N0 7 MiB, **T1 8.61 GiB**, F1 3.05 GiB, F2 4.97 GiB, T3 4.03 GiB, **T4
+6.37 GiB**, T5 46 MiB, T6 3.38 GiB, report 7 MiB. T1 is the largest: at `simple-20`
+(`rho=omega=2^15`) it keeps two live `Database`+`PublicMatrix`+`Hint` sets at once (the pristine
+`base` and the server's own mutable `cloned`, ~4.3 GiB each) — an inherent requirement of the
+bench's design (the server needs a copy it can mutate, independent of `base`, which
+`patch_hint`'s shared-matrix measurements still reference), not a bug. A 16 GiB development
+machine has headroom for this; a smaller machine should watch T1 and T4 specifically.
+
+These figures also predate #17's `records` fix (below): at the time, `t1_staleness_ops` kept a
+*third* full copy of the database (`records`) alive alongside `base` and `cloned`, so its live
+set at `simple-20` was actually all three — records + base + cloned, ≈13.6 GB — of which this
+machine could keep only 8.61 GiB resident, the rest going through the memory compressor (see the
+decompression incident below). With `records` now dropped right after `Database` is built from
+it, the same step's live set is just `base` + `cloned`, so its peak RSS should fall by up to one
+database's size (~4.3 GiB at `simple-20`) next time. No new peak-RSS numbers are given here; the
+next paper-scale run measures them.
 
 **How a run like this is validated — major page faults, not global `vm.swapusage`, plus (on
 macOS) the memory compressor's own decompression count.** This project's history includes two
@@ -100,10 +117,18 @@ counted as major faults.
 
 **This run's major page faults, per step**: N0 6, **T1 722**, F1 51, F2 270, T3 48, T4 271,
 T5 249, T6 52, report 7 — every one comfortably under 1000, despite T1's global-swap growth.
-**Every step's timed columns in this run are therefore judged valid**; none needed a re-run.
-(For comparison: the two corrupted early runs, before their respective fixes, are not
-reflected in any committed CSV or in this document's numbers — only the final, validated run
-is.)
+
+Those counts pass the major-fault criterion — the only one this run was checked against. That
+criterion cannot see macOS's memory compressor, exactly as the decompression incident above
+shows; #17 is what added the decompression check ("How a run like this is validated", above) in
+response. This run predates that check and was never re-examined under it, so its historical
+timed columns — **T1 at `simple-20` especially**, the exact shape the compressor-thrash incident
+above was measured on — are **not validated** by today's criterion, only by the older,
+insufficient one. The next paper-scale run must pass both the major-fault and the decompression
+check before its numbers are trusted (see "Refreshing these numbers" below). (For comparison:
+the two corrupted early runs, before their respective fixes, are not reflected in any committed
+CSV or in this document's numbers — only this run is, though as just explained it is not fully
+validated by the criteria now in place either.)
 
 ## Environment
 
@@ -113,7 +138,9 @@ is.)
 - Every CSV row also carries `git_commit` (`RRPIR_GIT_COMMIT`, short hash + `-dirty` if the
   worktree had uncommitted changes) and `machine` (`RRPIR_MACHINE`), both set by
   `scripts/lib.sh` — never hand-typed.
-- The full paper-scale run this document quotes was made from commit `df0064c84954`.
+- The full paper-scale run this document quotes was made from commit `df0064c84954`, before
+  #16, #17, and #18 (S10) — see "Honesty notes" above and "What changed since the recorded run"
+  below.
 
 ## Quick check (not a source of paper numbers)
 
@@ -166,6 +193,13 @@ distinguishes a real run's output from throwaway dev-scale test data and nothing
 | T6 | §9 | `scripts/t6-eth.sh` | `t6_eth_blocks.csv`, `t6_eth.csv` | ″ | 0m22s | 3457 MiB | 52 |
 | report | — | `scripts/report.sh` | reads all of the above | `results/report/{summary.md,tables.tex}` | 0.77s | 7 MiB | 7 |
 | **Total** | | | | | **≈1h59m** | | |
+
+**"Measured wall-clock", "Peak RSS", and "Major page faults" above are historical (`df0064c`,
+pre-fix)** — see "Honesty notes" and "What changed since the recorded run" for the PRs that
+changed the code they measured, and "Refreshing these numbers" for how the next run replaces
+them. F1 in particular should be faster next time: #16 makes both backends' patch strategies
+cheaper, and #18 (S10) additionally speeds up `frodo-16`'s Answer, which F1's `Q=1024` tail pays
+once per query, per repetition, per strategy.
 
 Every ID's exact command, paper location, and the full CSV schema behind its report columns
 are also in `docs/paper-numbers.md`; that file is the authoritative list, this one adds the
@@ -228,3 +262,65 @@ scale.
 all 959 trace blocks). Dominated by two serial per-segment `Setup` calls at store-build time
 (the keyword layer has no parallel `Setup` path); this cost is untimed and excluded from every
 CSV column, but is the reason this step's wall-clock is minutes rather than seconds.
+
+## What changed since the recorded run
+
+Three PRs landed after the run above, and no paper-scale run has been made since. Each fixes or
+speeds up something the recorded numbers are silent about or wrong about. The figures below are
+**dev-machine component probes measured while building each PR, not paper runs** — they bound
+what to expect, not what the next paper-scale run will print, and none of them belongs in a
+paper table.
+
+- **#16 — hint column-major.** The entry-level hint patch (Eq. (2), the incremental baseline
+  Rewind is measured against) and `Recover`/`prepare` now read or write one *contiguous* column
+  of `H` per changed cell or query column, instead of walking a cache line every `ω` entries.
+  Component probe at the paper shapes: the patch is 4–8× faster on FrodoPIR and 17–48× faster on
+  SimplePIR; `Recover`/`prepare` are equal or faster; dev-scale `Setup` is within about +7%.
+- **#17 — measurement correctness.** Dropped every bench's dead `records` copy of the database
+  (the cause of the compressor-thrash incident in "Memory" above); calibrated sub-microsecond
+  timings so a result no longer sits on the 41.67 ns Apple Silicon timer tick; divides
+  restricted-Rewind's per-cell cost by `c` instead of its own op count, matching the full
+  variant so T2's ratio compares the same `F` both ways; moved `staleness_apply`'s scratch value
+  and `measure_batched`'s drained pool buffer out of the timed region. Component probe: with the
+  dead buffer gone, `t1_lwe_ops`'s Answer at `simple-20` measured 125 ms — the figure the
+  940–973 ms in "Memory" above should have read all along.
+- **#18 (S10) — Answer kernel inlining pinned.** `rrpir_lwe::matvec::block_pass` moved from a
+  plain `#[inline]` (which left the choice to LLVM, and in this crate's call graph LLVM chose
+  badly) to `#[inline(never)]`, so every `R` monomorphization compiles on its own, with
+  `noalias` on its own slice parameters. Component probe (frodo-16, `R=2`, this machine): Answer
+  18.9 ms (11.4 GB/s) → 3.75 ms (57.4 GB/s). SimplePIR is unaffected at the widths these paper
+  configs use — its dispatch takes the `R=1` arm, which was never subject to the same choice.
+
+None of the three changes a public API, a CSV schema, or a report column; they change what the
+next run's numbers will be, and — for #17 specifically — whether the recorded ones above can be
+trusted at all (see "Honesty notes").
+
+## Refreshing these numbers
+
+For whoever runs the next paper-scale pipeline — by the repository owner's own decision, no
+benchmark in this document was run to produce it:
+
+1. Start from a clean clone of `main` and note its commit (`git rev-parse --short=12 HEAD`);
+   every CSV row records its own `git_commit` too, but the run itself is worth logging against
+   it up front.
+2. Use an otherwise idle machine, with memory-heavy applications closed first — it is the only
+   job that should be running (see "One-command reproduction" above). 16 GiB is enough; this
+   document's historical run used the machine in `docs/bench-machine.md`.
+3. Run `./scripts/reproduce-all.sh`. Expect on the order of two hours end to end, per the
+   historical total above; the script prints each step's own expected wall-clock before it
+   starts.
+4. Read `$RRPIR_RESULTS_DIR/reproduce-all.log` afterwards. A step the log warns on — more than
+   1000 major page faults, or (macOS only) more than `max(10 000, peak-RSS pages / 10)` memory
+   compressor decompressions — must be re-run alone before its numbers are trusted. CSVs are
+   append-only (`CsvSink::open` always opens with `.append(true)`, never truncates), so re-running
+   `reproduce-all.sh` from the top would duplicate every step that already succeeded instead of
+   replacing the one that didn't. Instead: delete that one step's CSV(s) from `$RRPIR_RESULTS_DIR`
+   (its row in "Per-ID reproduction" above names them), re-run that step's own script directly
+   (e.g. `./scripts/t4-incremental.sh`), then `./scripts/report.sh` to rebuild the tables from
+   the corrected CSVs.
+5. Update this file's "Per-ID reproduction" table from the new log (wall-clock, peak RSS, major
+   page faults) and its commit in "Environment" above, and update `docs/bench-machine.md` if the
+   run used a different machine.
+6. The paper's own numbers come from `results/report/summary.md` and `results/report/tables.tex`
+   (`scripts/report.sh`'s output) — never from this file, which is provenance and run-length
+   guidance, not the source of truth for a number in the paper.
