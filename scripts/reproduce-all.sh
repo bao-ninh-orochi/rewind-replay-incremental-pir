@@ -8,17 +8,24 @@
 # wall-clock on the development machine (see REPRODUCIBILITY.md for the
 # measured figures from the one full run this repository's history
 # records); after each step, prints and logs its actual wall-clock, peak
-# RSS, major page faults, and vm.swapusage before/after (via
-# /usr/bin/time -l/-v and scripts/lib.sh's swap_usage) to
+# RSS, major page faults, vm.swapusage before/after, and (Darwin only) the
+# delta in vm_stat's global "Decompressions" counter (via /usr/bin/time
+# -l/-v and scripts/lib.sh's swap_usage/vm_decompressions) to
 # $RRPIR_RESULTS_DIR/reproduce-all.log. Major page faults -- pages *this*
-# step's own process had to read back from disk -- are the criterion that
-# says whether its timed columns were corrupted by paging (this
-# repository's history includes exactly that at paper scale; see
-# REPRODUCIBILITY.md's memory notes); a step whose major faults exceed
-# $MAJOR_FAULTS_WARN gets an explicit warning. Global vm.swapusage is
-# logged too, for context, but is *not* the judging criterion by itself:
-# it also grows when macOS pages out unrelated idle applications to make
-# room, which touches none of this step's own memory or timing. Because
+# step's own process had to read back from disk -- are the Linux
+# validation criterion: they say whether its timed columns were corrupted
+# by paging (this repository's history includes exactly that at paper
+# scale; see REPRODUCIBILITY.md's memory notes); a step whose major faults
+# exceed $MAJOR_FAULTS_WARN gets an explicit warning. On macOS, major
+# faults alone are not enough: the memory compressor can decompress a page
+# back into RAM without ever touching disk, so a step can thrash the
+# compressor with major faults staying near zero (S8 finding F-A1;
+# REPRODUCIBILITY.md has the numbers) -- so this step's own decompression
+# delta is also checked, against a threshold scaled to this step's own
+# peak RSS, and warned on past it. Global vm.swapusage is logged too, for
+# context, but is *not* a judging criterion by itself: it also grows when
+# macOS pages out unrelated idle applications to make room, which touches
+# none of this step's own memory or timing. Because
 # /usr/bin/time cannot separate its own report from the wrapped command's stderr, that
 # report (only) is deferred to the log file rather than echoed live; the
 # command's own stdout/stderr otherwise stream through exactly as before.
@@ -107,15 +114,28 @@ step_eta() {
 # notes for what a genuinely corrupted step looked like.
 MAJOR_FAULTS_WARN=1000
 
+# A step's own vm_stat decompression delta (Darwin only) past
+# max($DECOMPRESSIONS_WARN_FLOOR, peak_RSS_pages/10) gets an explicit
+# WARNING: a tenth of the step's own peak RSS passed through the memory
+# compressor, on top of a flat floor that keeps this quiet on an idle
+# machine (background compressor activity runs about 600 decompressions/
+# minute even with nothing else running -- S8's own measurement). See
+# REPRODUCIBILITY.md's memory notes for the incident this threshold formula
+# comes from.
+DECOMPRESSIONS_WARN_FLOOR=10000
+
 # Run one step, timed, with its ETA printed first, and its actual
-# wall-clock, peak RSS, major page faults, and vm.swapusage before/after
-# logged after. "$@" is the command; $1/$2 are this step's id/description.
+# wall-clock, peak RSS, major page faults, vm.swapusage before/after, and
+# (Darwin only) vm_stat decompression delta logged after. "$@" is the
+# command; $1/$2 are this step's id/description.
 run_step() {
     local id=$1 desc=$2
     shift 2
     log "[$id] $desc -- expected: $(step_eta "$id")"
     local swap_before swap_after start end elapsed rc
+    local decompressions_before decompressions_after decompressions_delta
     swap_before="$(swap_usage)"
+    decompressions_before="$(vm_decompressions)"
     echo "[$id] vm.swapusage before: $swap_before" | tee -a "$LOG_FILE"
     start=$(date +%s)
     set +e
@@ -125,13 +145,20 @@ run_step() {
     end=$(date +%s)
     elapsed=$((end - start))
     swap_after="$(swap_usage)"
+    decompressions_after="$(vm_decompressions)"
+    decompressions_delta="unknown"
+    if [[ "$decompressions_before" != "unknown" && "$decompressions_after" != "unknown" ]]; then
+        decompressions_delta=$((decompressions_after - decompressions_before))
+    fi
     {
         echo "[$id] peak RSS: ${PEAK_RSS_MIB} MiB"
         echo "[$id] major page faults: ${MAJOR_PAGE_FAULTS}"
         echo "[$id] vm.swapusage after:  $swap_after (context only -- see the major-page-fault warning, if any, for whether THIS step paged)"
+        echo "[$id] vm_stat decompressions: +${decompressions_delta} (before=$decompressions_before after=$decompressions_after; Darwin only, see REPRODUCIBILITY.md)"
         printf '%s: %dm%02ds\n' "$id" "$((elapsed / 60))" "$((elapsed % 60))"
     } | tee -a "$LOG_FILE"
     major_faults_warning "$id" "$MAJOR_PAGE_FAULTS"
+    decompressions_warning "$id" "$decompressions_delta"
     if [[ $rc -ne 0 ]]; then
         die "[$id] failed (exit $rc) -- see $LOG_FILE"
     fi
@@ -149,6 +176,36 @@ major_faults_warning() {
              "footprint did not fit in memory during the run; its timed columns should not be" \
              "trusted as measured. Reduce this bench's memory (see REPRODUCIBILITY.md's memory" \
              "notes) and re-run this step alone."
+    fi
+}
+
+# Warns if a step's own vm_stat decompression delta exceeds
+# max($DECOMPRESSIONS_WARN_FLOOR, peak_RSS_pages/10) -- the macOS half of
+# validation (REPRODUCIBILITY.md's "How a run is validated"): major faults
+# alone are blind to the memory compressor, which decompresses a page back
+# into RAM without ever touching disk. A no-op if the delta, or the page
+# size needed to scale the threshold to this step's own peak RSS, could not
+# be determined (Darwin only; never a reason to fail).
+decompressions_warning() {
+    local id=$1 delta=$2
+    if [[ "$delta" == "unknown" ]]; then
+        return 0
+    fi
+    local page_size threshold peak_rss_pages
+    page_size="$(vm_page_size)"
+    threshold=$DECOMPRESSIONS_WARN_FLOOR
+    if [[ "$page_size" != "unknown" && "$PEAK_RSS_MIB" != "unknown" ]]; then
+        peak_rss_pages=$(( PEAK_RSS_MIB * 1048576 / page_size ))
+        if (( peak_rss_pages / 10 > threshold )); then
+            threshold=$(( peak_rss_pages / 10 ))
+        fi
+    fi
+    if (( delta > threshold )); then
+        warn "[$id] ${delta} pages decompressed by the memory compressor (threshold ${threshold}) --" \
+             "this step's own footprint likely did not fit in RAM even though major faults stayed" \
+             "low: macOS decompresses pages without a major fault (REPRODUCIBILITY.md's 'How a run" \
+             "is validated'). Its timed columns should not be trusted as measured; reduce this" \
+             "bench's memory and re-run this step alone."
     fi
 }
 
