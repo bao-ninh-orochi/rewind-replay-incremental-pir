@@ -281,9 +281,11 @@ paper table.
   timings so a result no longer sits on the 41.67 ns Apple Silicon timer tick; divides
   restricted-Rewind's per-cell cost by `c` instead of its own op count, matching the full
   variant so T2's ratio compares the same `F` both ways; moved `staleness_apply`'s scratch value
-  and `measure_batched`'s drained pool buffer out of the timed region. Component probe: with the
-  dead buffer gone, `t1_lwe_ops`'s Answer at `simple-20` measured 125 ms — the figure the
-  940–973 ms in "Memory" above should have read all along.
+  and `measure_batched`'s drained pool buffer out of the timed region. Component probe: a
+  throwaway probe holding only the `simple-20` database and one query (no dead copy) measured
+  Answer at ≈125 ms warm, against the 940–973 ms `t1_lwe_ops` read with the dead copy alive
+  (see "How a run like this is validated"). The fixed `t1_lwe_ops` itself has not yet been run
+  at paper scale.
 - **#18 (S10) — Answer kernel inlining pinned.** `rrpir_lwe::matvec::block_pass` moved from a
   plain `#[inline]` (which left the choice to LLVM, and in this crate's call graph LLVM chose
   badly) to `#[inline(never)]`, so every `R` monomorphization compiles on its own, with

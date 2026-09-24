@@ -630,10 +630,13 @@ fn derive_t2(staleness: &Table) -> Table {
 
 const T2_NOTE: &str = "Derived from `t1_staleness_ops.csv` (no CSV of its own). \"patch/Rewind\" \
 is the paper's `n` vs. `1` per-cell price ratio (§2.3, §4.5). The paper counts multiply-adds; \
-this measures wall-clock, which also reflects memory access, so the measured ratio is expected \
-to come out below `n` (and `Q*` correspondingly below `n−1`): since the hint went column-major \
+this measures wall-clock, which also reflects memory access. Since the hint went column-major \
 (#16), the patch's `n` multiply-adds per changed cell are one contiguous, vectorizable axpy, \
-while Rewind's one multiply-add per cell is a scattered access. *restricted* is the client's \
+while full Rewind's one multiply-add per cell is a scattered access, so *full*'s measured ratio \
+is expected below `n` (and its `Q*` below `n−1`). *restricted* can land above `n` when `ℓ>1` \
+(SimplePIR): it multiplies only the entries of `F` in `cols(i)` (about `1/ℓ` of them) and skips \
+the other records whole, so its cost per changed cell can fall far below one multiply-add — the \
+paper's \"at most `c`\" is an upper bound. *restricted* is the client's \
 real, shipped Rewind path (`Client::finish`), *full* is shown alongside for context. \
 `patch_ns_per_cell` and both Rewind columns are priced per the same denominator — the staleness \
 `c` (changed cells \
