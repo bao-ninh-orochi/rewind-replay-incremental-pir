@@ -1,9 +1,11 @@
 // PORTED-FROM: IKPIR crates/ikpir-common/src/backend/matvec.rs @ fcfb2b5 (Apache-2.0)
 // `matvec_accumulate` and its per-microarch block-size dispatch are kept
 // verbatim (including its unit tests, which pin the blocking arms against
-// a naive loop bit for bit), except `block_pass`'s `q[..full].chunks_exact(R)`
+// a naive loop bit for bit), except: `block_pass`'s `q[..full].chunks_exact(R)`
 // is `as_chunks::<R>()` instead (this toolchain's
-// clippy::chunks_exact_to_as_chunks; same values, same order).
+// clippy::chunks_exact_to_as_chunks; same values, same order); and
+// `block_pass` is pinned `#[inline(never)]` here, where IKPIR leaves it
+// plain `#[inline]` (S10 -- see that attribute's own comment for why).
 // `column_dot_accumulate` is new: it has no IKPIR equivalent. It replaces
 // this file's earlier `matvec_accumulate_window` (S9, hint column-major):
 // once `Hint` stores `H` as `ω` contiguous `n`-entry columns instead of `n`
@@ -52,6 +54,11 @@
 //! - **Constant-time.** Neither kernel branches on `q`/`d`'s values, only
 //!   on the public shape `(rows, width)` — safe for secret-dependent
 //!   inputs (`recover`'s `s`, `answer`'s `qu`).
+//! - **Inlining is pinned, not left to LLVM.** `block_pass` is
+//!   `#[inline(never)]`, not plain `#[inline]`, because in this crate's
+//!   call graph the plain hint let the inliner pick a ~5× slower codegen
+//!   at FrodoPIR's ω on aarch64 (11 GB/s vs. 57 GB/s) — see the attribute
+//!   itself for the measurement.
 //!
 //! # Tuning — the dispatch table is a measured, per-µarch object
 //!
@@ -125,7 +132,18 @@ pub(crate) fn matvec_accumulate(acc: &mut [u32], d: &[u32], q: &[u32]) {
 
 /// One monomorphised blocking level: fold `R` rows per pass over `acc`,
 /// then the `q.len() mod R` tail rows one at a time.
-#[inline]
+//
+// Pinned to `#[inline(never)]`; IKPIR's original is plain `#[inline]`. Left
+// to LLVM, that hint is only a suggestion, and in this crate's call graph
+// the inliner's choice cost ~5x throughput on the `513..=1024 =>
+// block_pass::<2>` arm on aarch64 (FrodoPIR's ω): 11 GB/s inlined vs.
+// 57 GB/s not, measured on the same `db.cells()`/`qu` slices. `never`, not
+// `always`: both restore 57 GB/s here, but `never` compiles each `R`
+// monomorphisation on its own, with `noalias` on its own slice parameters,
+// independent of whichever caller would otherwise decide to fold it in --
+// and `matvec_accumulate` calls `block_pass` once per `answer`, so the
+// call itself is free to keep.
+#[inline(never)]
 fn block_pass<const R: usize>(acc: &mut [u32], d: &[u32], q: &[u32]) {
     let width = acc.len();
     let n = q.len();
