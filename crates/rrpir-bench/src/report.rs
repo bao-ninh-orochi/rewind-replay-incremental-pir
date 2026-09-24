@@ -630,7 +630,12 @@ fn derive_t2(staleness: &Table) -> Table {
 
 const T2_NOTE: &str = "Derived from `t1_staleness_ops.csv` (no CSV of its own). \"patch/Rewind\" \
 is the paper's `n` vs. `1` per-cell price ratio (§2.3, §4.5); *restricted* is the client's real, \
-shipped Rewind path (`Client::finish`), *full* is shown alongside for context. `Q*` reads the \
+shipped Rewind path (`Client::finish`), *full* is shown alongside for context. `patch_ns_per_cell` \
+and both Rewind columns are priced per the same denominator — the staleness `c` (changed cells \
+of `F`) at that row, never a per-operation count — so each ratio is genuinely patch time / \
+Rewind time for the *same* `F` (an earlier bug priced restricted Rewind per the op count it \
+returns instead, an incomparable denominator once that count stopped tracking `c`; see \
+`rrpir_uipir::rewind`'s module docs). `Q*` reads the \
 plan's `maintain` term as the per-cell `StalenessUpdate` cost paid regardless of pin policy — \
 this report's own interpretation of an underspecified formula, not a literal column; see the \
 module docs of `rrpir_bench::report` and this ID's row in `docs/paper-numbers.md`.";
@@ -1249,8 +1254,16 @@ mod tests {
             "k-cells", "8", "100", "100", "100", "100", "0", "10", "39", "5", "5", "5", "5", "0",
             "5", "5", "5", "5", "0", "5", "5", "5", "5", "0",
         ];
-        // Phase B: spread=uniform, c=100; patch=1000, rewind_restricted=10
-        // (ratio 100), rewind_full=20 (ratio 50).
+        // Phase B: spread=uniform, c=100; patch=1000,
+        // rewind_restricted_ns_per_cell=10 (= median 1000 / c 100, D3's
+        // fixed denominator -- ratio 100), rewind_full=20 (ratio 50).
+        // `restricted_ops` is deliberately 7, distinct from `c`: derive_t2
+        // never reads that column (it trusts the CSV's own per-cell value),
+        // but if it -- or the bench that writes it -- ever regressed to
+        // dividing by `restricted_ops` instead of `c`, this row's ratio
+        // would visibly change (1000/7 ≈ 142.9, not 10, giving
+        // ratio_restricted ≈ 7, not 100) and the assertions below would
+        // fail.
         let phase_b_values: &[&str] = &[
             "uniform", "100", "2000", "2000", "2000", "2000", "0", "20", "1000", "1000", "1000",
             "1000", "0", "10", "7", "3000", "3000", "3000", "3000", "0", "300", "300", "300",

@@ -406,6 +406,10 @@ fn run<S: LweScheme>(
         config.plaintext_bits(),
     );
     let db = Database::from_records(layout, &records, config.plaintext_bits())?;
+    // `records` is fully copied into `db`; keeping it alive for the rest of
+    // the run would otherwise idle at the database's own size for no
+    // further use (S8 finding F-A1).
+    drop(records);
     let seed = random_seed(&mut rng);
     // Untimed preamble: never measured by this bench, so the parallel,
     // bit-identical path is exactly the case it exists for.
@@ -426,6 +430,14 @@ fn run<S: LweScheme>(
             hint: base.hint.clone(),
         };
         let (server, public) = Server::new(cloned, 0);
+        // This probe client's prepared queue is never populated (no
+        // `.prepare()` call anywhere below): `Client::query` does
+        // conditionally consume one queued item per call when the queue is
+        // nonempty, but with the queue permanently empty here, every call
+        // takes the "fresh" path instead, drawing new randomness and
+        // touching neither the database nor `F` -- genuinely repeatable, as
+        // `measure`'s calibration now requires (verified against
+        // `rrpir_uipir::Client::query`'s source, not assumed).
         let mut client = Client::<S>::new(&public, 0);
         let mut rng2 = seeded_rng(common.seed ^ 0xF1F1_F1F1_F1F1_F1F1);
         let index = layout.num_records() / 2;

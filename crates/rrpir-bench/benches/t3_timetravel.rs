@@ -56,12 +56,12 @@
 //! make the constancy visible, per the plan). `finish_current_ns` is
 //! measured once per phase and copied into every row of that phase, same
 //! reasoning. `ingest_ns_per_entry` measures `ArchiveIndex::ingest` alone
-//! on a *fresh* index (a pool of `warmup+reps` freshly-constructed
-//! indices, one popped per repetition -- the only way to time `ingest` at
-//! all, since it moves `latest()` forward by exactly one version per call)
-//! fed the window's first transcript, divided by that transcript's entry
-//! count -- one representative transcript stands in for the rest, as in
-//! `t1_staleness_ops`.
+//! on a *fresh* index each call (`measure_batched`, bounded to its own
+//! `MAX_POOL` rather than a `warmup+reps`-sized pool -- the only way to
+//! time `ingest` at all, since it moves `latest()` forward by exactly one
+//! version per call) fed the window's first transcript, divided by that
+//! transcript's entry count -- one representative transcript stands in
+//! for the rest, as in `t1_staleness_ops`.
 //!
 //! # Self-checks
 //!
@@ -85,7 +85,7 @@ use rrpir_bench::cli::CommonArgs;
 use rrpir_bench::configs::{PaperConfig, SchemeKind, by_name};
 use rrpir_bench::csv::CsvSink;
 use rrpir_bench::env::RunMeta;
-use rrpir_bench::measure::{Stats, measure};
+use rrpir_bench::measure::{Stats, measure, measure_batched};
 use rrpir_bench::staleness_build::{Spread, k_cells_batch};
 use rrpir_bench::workload::{random_records, seeded_rng};
 use rrpir_lwe::size::{answer_byte_size, query_byte_size};
@@ -218,6 +218,11 @@ fn run<S: LweScheme>(
         config.plaintext_bits(),
     );
     let db = Database::from_records(layout, &records, config.plaintext_bits())?;
+    // `records` is fully copied into `db`; keeping it alive for the rest of
+    // the run would otherwise idle at the database's own size for no
+    // further use (S8 finding F-A1) -- every window below reads a probed
+    // record's initial value from `base.db` instead (see below).
+    drop(records);
     let seed = random_seed(&mut rng);
     // Untimed preamble, run exactly once: never measured by this bench, so
     // the parallel, bit-identical path is exactly the case it exists for.
@@ -231,7 +236,6 @@ fn run<S: LweScheme>(
 
     let warmup = common.warmup;
     let reps = common.reps;
-    let total = (warmup + reps) as usize;
 
     // server_answer_ns / query_bytes / answer_bytes: measured once per
     // config -- Answer's cost and every message's size do not depend on
@@ -307,7 +311,11 @@ fn run<S: LweScheme>(
             .max_by_key(|&(&rec, &cnt)| (cnt, std::cmp::Reverse(rec)))
             .map(|(&rec, _)| rec)
             .expect("window >= 1 and tau >= 1 guarantee at least one touch");
-        let initial_value = records[layout.record_range(index)].to_vec();
+        // `base.db` is never mutated (only per-window clones of it are, via
+        // `server` above) and so always still holds every record's version-0
+        // value -- the accessor D1 (S8) points at instead of keeping the
+        // original `records` buffer alive for the whole run.
+        let initial_value = base.db.record(index).to_vec();
         let history_ref =
             record_history(&initial_value, &transcripts, index, config.plaintext_bits());
 
@@ -350,13 +358,22 @@ fn run<S: LweScheme>(
             .map(|t| t.fixed_width_bits(&bounds))
             .sum();
         let first_trans = &transcripts[0];
-        let mut ingest_pool: Vec<ArchiveIndex> = (0..total).map(|_| ArchiveIndex::new(0)).collect();
-        let ingest_stats = measure(warmup, reps, || {
-            let mut idx = ingest_pool.pop().expect("pool sized to warmup+reps");
-            idx.ingest(black_box(first_trans), black_box(&bounds))
-                .expect("ingest of our own first transcript cannot fail");
-            black_box(idx)
-        });
+        // `ArchiveIndex::ingest` moves `latest()` forward by exactly one
+        // version per call, so timing it at all needs a fresh index per
+        // call -- `measure_batched` builds one (untimed), ingests into it
+        // (timed), and returns it, capped at a bounded pool
+        // (`rrpir_bench::measure`'s `MAX_POOL`) rather than a hand-built
+        // `Vec` of `warmup+reps` indices held simultaneously (S8/D2).
+        let ingest_stats = measure_batched(
+            warmup,
+            reps,
+            || ArchiveIndex::new(0),
+            |mut idx| {
+                idx.ingest(black_box(first_trans), black_box(&bounds))
+                    .expect("ingest of our own first transcript cannot fail");
+                idx
+            },
+        );
 
         // history: one query, the whole retained history of `index`.
         let history_result = tt_a.history(&p, &a)?;

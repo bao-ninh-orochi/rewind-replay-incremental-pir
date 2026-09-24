@@ -117,6 +117,33 @@ swap_usage() {
     esac
 }
 
+# Global vm_stat "Decompressions" counter (Darwin only). macOS's memory
+# compressor can decompress a page back into RAM without that being a
+# major page fault (it never touches disk), so major-fault counting alone
+# is blind to it -- exactly the S8/F-A1 blind spot: a dead ~4.3 GB buffer
+# at simple-20 pushed `t1_lwe_ops`'s Answer from a 125 ms probe to 940-973
+# ms with only 31 major faults recorded, while one reproduction logged
+# 6.77M decompressions (16 KiB pages) against an idle-background rate of
+# about 600/minute on the same machine. "unknown" on any other OS: nothing
+# to add on Linux, where zswap/zram activity is already counted as major
+# faults.
+vm_decompressions() {
+    case "$(uname -s)" in
+        Darwin) vm_stat 2>/dev/null | awk -F'[: ]+' '/^Decompressions/{gsub(/\./,"",$2); print $2; found=1} END{if(!found) print "unknown"}' ;;
+        *)      echo "unknown" ;;
+    esac
+}
+
+# `vm_stat`'s own page size in bytes (Darwin only), read from its header
+# line rather than hardcoded: it differs by hardware (16 KiB on Apple
+# Silicon, 4 KiB on Intel Macs). "unknown" elsewhere.
+vm_page_size() {
+    case "$(uname -s)" in
+        Darwin) vm_stat 2>/dev/null | awk -F'[()]' '/page size of/{n=$2; gsub(/[^0-9]/,"",n); print n; found=1} END{if(!found) print "unknown"}' ;;
+        *)      echo "unknown" ;;
+    esac
+}
+
 # Set by run_timed_capturing_rss (globals, not a `local` return value: the
 # wrapped command's own stdout must stream through untouched, so this
 # function cannot use a `$(...)` command-substitution return without

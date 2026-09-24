@@ -65,21 +65,38 @@ of `base`, which `patch_hint`'s shared-matrix measurements still reference), not
 16 GiB development machine has headroom for this; a smaller machine should watch T1 and T4
 specifically.
 
-**How a run like this is validated — major page faults, not global `vm.swapusage`.** This
-project's history includes two real bugs where a bench pooled `warmup+reps` large clones
-(a full `Client`, or later a `Hint`) ahead of a timed loop, so all of them were alive at once;
-at paper scale this did not fit in memory, and the resulting swap I/O corrupted the timed
-measurement itself (`patch_ns_per_cell` read 219 µs/cell against 3.7 µs/cell for the identical
-`patch_hint` kernel on a shared matrix, in one early run — see the git history of
-`crates/rrpir-bench/benches/t1_staleness_ops.rs` and `src/measure.rs`'s `measure_batched` for
-the fix). After both were fixed, a further run still showed **global** `vm.swapusage` growing
-during T1 (`5342 MB` before this run to `6788 MB` after T1) — but global swap also grows when
-macOS pages out *other*, unrelated idle applications to make room for a legitimately large
-process; that never touches the bench's own timed regions. The criterion that actually answers
-"did paging corrupt this step's own measurements" is that **process's own major page faults**
-(`ru_majflt` — pages *it* had to read back from disk, as opposed to "page reclaims"/
-`ru_minflt`, soft faults that never touch disk), which `/usr/bin/time -l` reports on the
-"page faults" line and `reproduce-all.sh` logs (and warns on, past 1000) for every step.
+**How a run like this is validated — major page faults, not global `vm.swapusage`, plus (on
+macOS) the memory compressor's own decompression count.** This project's history includes two
+real bugs where a bench pooled `warmup+reps` large clones (a full `Client`, or later a `Hint`)
+ahead of a timed loop, so all of them were alive at once; at paper scale this did not fit in
+memory, and the resulting swap I/O corrupted the timed measurement itself (`patch_ns_per_cell`
+read 219 µs/cell against 3.7 µs/cell for the identical `patch_hint` kernel on a shared matrix,
+in one early run — see the git history of `crates/rrpir-bench/benches/t1_staleness_ops.rs` and
+`src/measure.rs`'s `measure_batched` for the fix). After both were fixed, a further run still
+showed **global** `vm.swapusage` growing during T1 (`5342 MB` before this run to `6788 MB`
+after T1) — but global swap also grows when macOS pages out *other*, unrelated idle
+applications to make room for a legitimately large process; that never touches the bench's own
+timed regions. The criterion that actually answers "did paging corrupt this step's own
+measurements" is that **process's own major page faults** (`ru_majflt` — pages *it* had to read
+back from disk, as opposed to "page reclaims"/`ru_minflt`, soft faults that never touch disk),
+which `/usr/bin/time -l` reports on the "page faults" line and `reproduce-all.sh` logs (and
+warns on, past 1000) for every step. This remains the whole criterion on Linux.
+
+A third incident (S8 finding F-A1) showed major faults are not the whole story on macOS: a
+bench that kept a fully-copied `records` buffer alive for no further use (dead weight the size
+of the whole database — 4.3 GB at `simple-20`) pushed `t1_lwe_ops`'s Answer from a 125 ms probe
+that built only the database to 940–973 ms, with major faults staying at just **31** — because
+macOS's memory compressor decompresses a page back into RAM *without* that being a major fault
+(it never touches disk). One reproduction logged 6.77M decompressions and 7.10M compressions
+(16 KiB pages, roughly 110 GB through the compressor) around that one run, against an idle
+background rate of about 600 decompressions/minute on the same machine. So on macOS,
+`reproduce-all.sh` also tracks the global `vm_stat` "Decompressions" delta around each step
+(`scripts/lib.sh`'s `vm_decompressions`) and warns if it exceeds `max(10 000, peak_RSS_pages /
+10)` — a tenth of the step's own peak RSS having passed through the compressor, floored so an
+idle machine's own background rate never trips it. A step whose *only* symptom is a large
+decompression delta with major faults still low is exactly the case major-fault counting alone
+would have missed. On Linux there is nothing to add: zswap/zram activity there is already
+counted as major faults.
 
 **This run's major page faults, per step**: N0 6, **T1 722**, F1 51, F2 270, T3 48, T4 271,
 T5 249, T6 52, report 7 — every one comfortably under 1000, despite T1's global-swap growth.

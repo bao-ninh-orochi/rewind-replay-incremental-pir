@@ -29,9 +29,11 @@
 //! `query_ns` does not depend on `c` (Query never reads the database or
 //! `F`), so it is measured once per config and copied into every row
 //! rather than re-measured at each grid point. `rewind_full_ns`/
-//! `rewind_restricted_ns` each run on a fresh, pre-built (untimed) copy of
-//! the current answer per repetition -- the binding "copy outside the
-//! timer" rule -- since both mutate their answer in place. `recover_ns`
+//! `rewind_restricted_ns` each run on one scratch answer, cloned once
+//! outside the timer and mutated in place across every repeated call: both
+//! mutate their answer in place, but the multiply-add count neither depends
+//! on nor is corrupted by the buffer's drifting contents (S8/D2; see
+//! `t1_staleness_ops.rs`'s matching fix for the full reasoning). `recover_ns`
 //! and `replay_ns` reuse one already-rewound-to-the-pin input across every
 //! repetition (neither mutates its input). `rewind_server_ns` is not
 //! measured separately: `Server::answer_rewound` runs the exact same
@@ -127,6 +129,10 @@ fn run<S: LweScheme>(
     let index = layout.num_records() / 2;
     let expected_initial: Vec<u32> = records[layout.record_range(index)].to_vec();
     let db = Database::from_records(layout, &records, config.plaintext_bits())?;
+    // `records` is fully copied into `db`; keeping it alive for the rest of
+    // the run would otherwise idle at the database's own size for no
+    // further use (S8 finding F-A1).
+    drop(records);
     let seed = random_seed(&mut rng);
 
     // Setup: the one expensive, untimed operation, run exactly once, and
@@ -168,7 +174,6 @@ fn run<S: LweScheme>(
 
     let warmup = common.warmup;
     let reps = common.reps;
-    let total = (warmup + reps) as usize;
 
     // query_ns does not depend on c (Query never reads the database or F):
     // measured once, copied into every row.
@@ -225,36 +230,46 @@ fn run<S: LweScheme>(
                 query::<S, _>(&bundle.params, &bundle.matrix, index, &mut rng)?;
             let ans_current = server.answer(&query_obj)?;
 
-            // rewind_full / rewind_restricted: each rep mutates its own
-            // pre-built copy in place (binding rule: copy outside the
-            // timer).
-            let mut pool_full: Vec<rrpir_lwe::Answer> =
-                (0..total).map(|_| ans_current.answer.clone()).collect();
+            // rewind_full / rewind_restricted: one scratch `Answer` each,
+            // mutated in place across every call (`measure`; S8/D2) --
+            // never a `total`-sized pool of clones held simultaneously (as
+            // T1's matching fix: see `t1_staleness_ops.rs`'s module docs).
+            // Both `rewind` calls perform the same count of multiply-adds
+            // regardless of the buffer's current contents, so re-rewinding
+            // an already-rewound scratch answer costs the same as the
+            // first call even as its values drift, under wrapping
+            // arithmetic, into numbers with no decoding meaning --
+            // correctness is checked separately, never on this scratch
+            // buffer (self-check #2, below). Neither call's return value (a
+            // multiply-add count) depends on the buffer's contents, so it
+            // alone would not stop the optimizer from proving the mutation
+            // dead; each closure `black_box`es the buffer itself after
+            // mutating it to prevent that.
+            let mut rewind_full_scratch = ans_current.answer.clone();
             let rewind_full_stats = measure(warmup, reps, || {
-                let mut ans = pool_full.pop().expect("pool sized to warmup+reps");
                 let ops = rewind(
                     &layout,
                     query_obj.as_slice(),
                     black_box(&staleness),
-                    ans.as_mut_slice(),
+                    rewind_full_scratch.as_mut_slice(),
                 )
                 .expect("rewind at a self-checked config cannot fail");
-                black_box((ans, ops))
+                black_box(rewind_full_scratch.as_slice());
+                ops
             });
 
-            let mut pool_restricted: Vec<rrpir_lwe::Answer> =
-                (0..total).map(|_| ans_current.answer.clone()).collect();
+            let mut rewind_restricted_scratch = ans_current.answer.clone();
             let rewind_restricted_stats = measure(warmup, reps, || {
-                let mut ans = pool_restricted.pop().expect("pool sized to warmup+reps");
                 let ops = rewind_restricted(
                     &layout,
                     query_obj.as_slice(),
                     black_box(&staleness),
-                    ans.as_mut_slice(),
+                    rewind_restricted_scratch.as_mut_slice(),
                     index,
                 )
                 .expect("rewind_restricted at a self-checked config cannot fail");
-                black_box((ans, ops))
+                black_box(rewind_restricted_scratch.as_slice());
+                ops
             });
 
             // recover_ns: one answer rewound (restricted -- Recover only

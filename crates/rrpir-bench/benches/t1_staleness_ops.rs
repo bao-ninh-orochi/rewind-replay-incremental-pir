@@ -46,10 +46,20 @@
 //! is a fair repeated measurement, not `reps` copies of the same call
 //! (unlike, say, `t1_lwe_ops`'s `answer_ns`, which reuses one fixed query).
 //!
-//! `rewind_full_ns`/`rewind_restricted_ns` each run on a fresh copy of the
-//! current answer, cloned immediately before each timed call
-//! (`rrpir_bench::measure::measure_batched`; both `rewind` calls mutate
-//! their answer in place). `patch_ns` (the patch half of
+//! `rewind_full_ns`/`rewind_restricted_ns` each run `rrpir_bench::measure`
+//! (not `measure_batched`) on one scratch `Answer`, cloned once outside the
+//! timer and mutated in place across every repeated call: both `rewind`
+//! calls perform the same count of multiply-adds regardless of the
+//! buffer's current contents, so re-rewinding an already-rewound scratch
+//! answer costs the same as the first call even as its values drift, under
+//! wrapping arithmetic, into numbers with no decoding meaning by the end
+//! of the run -- correctness is checked separately, never on this scratch
+//! buffer (see "Self-checks", below). `restricted_ops` (the multiply-add
+//! count `rewind_restricted` actually paid, kept in its own CSV column
+//! -- see `rewind_restricted_ns_per_cell`'s own docs for why it is *not*
+//! this column's denominator) is read from one further, untimed call on a
+//! second scratch answer, since it is a deterministic function of
+//! `staleness`/`index`, not a timed sample. `patch_ns` (the patch half of
 //! `Client::move_pin_by_patch`: `H <- H + A*F`, `rrpir_lwe::patch_hint`) is
 //! timed the same way: a fresh `Hint` clone sharing the one canonical
 //! `PublicMatrix`, with this grid point's whole accumulated `F`
@@ -268,6 +278,11 @@ fn run<S: LweScheme>(
         config.plaintext_bits(),
     );
     let db = Database::from_records(layout, &records, config.plaintext_bits())?;
+    // `records` is fully copied into `db`; keeping it alive for the rest of
+    // the run would otherwise idle at the database's own size for no
+    // further use (S8 finding F-A1 -- the same dead-buffer pattern
+    // `t1_lwe_ops` surfaced, here too).
+    drop(records);
     let seed = random_seed(&mut rng);
     // setup_parallel: this bench never times Setup itself (unlike
     // t1_lwe_ops), so the multi-threaded, bit-identical path is exactly the
@@ -391,10 +406,17 @@ fn run<S: LweScheme>(
                 .expect("decode of our own encoding cannot fail")
         });
 
+        // The closure returns the scratch `f` itself (rather than the `()`
+        // its `.expect()` call would otherwise yield) so its drop happens
+        // where every other measurement's does, outside the timer -- F-A4:
+        // dropping a populated `Staleness` here is real (non-trivial) work,
+        // and doing it inside the closure's body would time that drop
+        // alongside `apply` itself.
         let staleness_apply_stats = measure(warmup, reps, || {
             let mut f = Staleness::new();
             f.apply(black_box(&trans), black_box(&bounds))
-                .expect("apply of a transcript this server just produced cannot fail")
+                .expect("apply of a transcript this server just produced cannot fail");
+            f
         });
 
         let mut row = common_prefix::<S>(cfg, config, layout, common, &meta, tau, k_cells);
@@ -543,46 +565,61 @@ fn run<S: LweScheme>(
                 query::<S, _>(&base.params, &base.matrix, index, &mut rng)?;
             let ans_current = server.answer(&query_obj)?;
 
-            // Each timed call gets its own fresh copy of `ans_current`,
-            // built immediately before it (`measure_batched`), since
-            // `rewind`/`rewind_restricted` mutate in place -- never a pool
-            // of `warmup+reps` copies (this column's `Answer` is small at
-            // every paper config, but the pattern is kept uniform with the
-            // Hint pools above, which are not).
-            let rewind_full_stats = measure_batched(
-                warmup,
-                reps,
-                || ans_current.answer.clone(),
-                |mut ans| {
-                    let ops = rewind(
-                        &layout,
-                        query_obj.as_slice(),
-                        black_box(&staleness),
-                        ans.as_mut_slice(),
-                    )
-                    .expect("rewind at a self-checked config cannot fail");
-                    black_box((ans, ops))
-                },
-            );
+            // One scratch `Answer` each, mutated in place across every
+            // call (`measure`, not `measure_batched`: D2/S8) -- never a
+            // fresh clone per repetition. `rewind`/`rewind_restricted`
+            // perform the same |supp F| (or |supp F ∩ cols(i)|)
+            // multiply-adds regardless of the buffer's current contents,
+            // so re-rewinding an already-rewound scratch answer costs the
+            // same as the first call, even though its values drift under
+            // wrapping arithmetic into numbers with no decoding meaning;
+            // correctness is checked separately, on a freshly rewound copy
+            // (`ans_at_pin`, below) and by the self-check at the end of
+            // each spread. Neither `rewind` nor `rewind_restricted`'s
+            // return value (a multiply-add count) depends on the scratch
+            // buffer's contents, so it alone would not stop the optimizer
+            // from proving the mutation dead; each closure `black_box`es
+            // the buffer itself after mutating it to prevent that.
+            let mut rewind_full_scratch = ans_current.answer.clone();
+            let rewind_full_stats = measure(warmup, reps, || {
+                let ops = rewind(
+                    &layout,
+                    query_obj.as_slice(),
+                    black_box(&staleness),
+                    rewind_full_scratch.as_mut_slice(),
+                )
+                .expect("rewind at a self-checked config cannot fail");
+                black_box(rewind_full_scratch.as_slice());
+                ops
+            });
 
-            let mut restricted_ops = 0usize;
-            let rewind_restricted_stats = measure_batched(
-                warmup,
-                reps,
-                || ans_current.answer.clone(),
-                |mut ans| {
-                    let ops = rewind_restricted(
-                        &layout,
-                        query_obj.as_slice(),
-                        black_box(&staleness),
-                        ans.as_mut_slice(),
-                        index,
-                    )
-                    .expect("rewind_restricted at a self-checked config cannot fail");
-                    restricted_ops = ops;
-                    black_box((ans, ops))
-                },
-            );
+            // restricted_ops (kept for its own CSV column, D3): one
+            // untimed call on its own scratch answer, never derived from
+            // the timed samples above/below -- it is a deterministic
+            // function of `staleness`/`index`, not a per-call measurement.
+            let mut restricted_ops_scratch = ans_current.answer.clone();
+            let restricted_ops = rewind_restricted(
+                &layout,
+                query_obj.as_slice(),
+                &staleness,
+                restricted_ops_scratch.as_mut_slice(),
+                index,
+            )
+            .expect("rewind_restricted at a self-checked config cannot fail");
+
+            let mut rewind_restricted_scratch = ans_current.answer.clone();
+            let rewind_restricted_stats = measure(warmup, reps, || {
+                let ops = rewind_restricted(
+                    &layout,
+                    query_obj.as_slice(),
+                    black_box(&staleness),
+                    rewind_restricted_scratch.as_mut_slice(),
+                    index,
+                )
+                .expect("rewind_restricted at a self-checked config cannot fail");
+                black_box(rewind_restricted_scratch.as_slice());
+                ops
+            });
 
             let mut ans_at_pin = ans_current.answer.clone();
             rewind_restricted(
@@ -696,9 +733,14 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&rewind_full_stats));
             row.push((rewind_full_stats.median_ns / c as f64).to_string());
             row.extend(stats_fields(&rewind_restricted_stats));
-            row.push(
-                (rewind_restricted_stats.median_ns / restricted_ops.max(1) as f64).to_string(),
-            );
+            // Per changed cell `c` of `F`, the same denominator as
+            // `rewind_full_ns_per_cell` -- never `restricted_ops`, the
+            // index-dependent op count `rewind_restricted` actually paid
+            // (S8 finding F-A3: `rewind_restricted` scans every record of
+            // `F`, so its time is not proportional to `restricted_ops`;
+            // see `rrpir_uipir::rewind`'s module docs). `restricted_ops` is
+            // still recorded in its own column, below, for reference.
+            row.push((rewind_restricted_stats.median_ns / c as f64).to_string());
             row.push(restricted_ops.to_string());
             row.extend(stats_fields(&rewind_full_stats)); // rewind_server: same call as rewind_full.
             row.extend(stats_fields(&replay_stats));

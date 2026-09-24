@@ -113,6 +113,12 @@ fn run<S: LweScheme>(
     let index = layout.num_records() / 2;
     let expected: Vec<u32> = records[layout.record_range(index)].to_vec();
     let db = Database::from_records(layout, &records, config.plaintext_bits())?;
+    // `records` is fully copied into `db`; keeping it alive for the rest of
+    // the run would otherwise idle at the database's own size (4.3 GB at
+    // simple-20) and risk pushing the process into macOS's memory
+    // compressor (S8 finding F-A1: this exact bench, at this exact config,
+    // is the one that surfaced it -- see REPRODUCIBILITY.md).
+    drop(records);
     let seed = random_seed(&mut rng);
 
     // Setup: timed once, serial (never setup_parallel for a timed setup_s;
@@ -234,26 +240,28 @@ fn run<S: LweScheme>(
         .expect("recover at a self-checked config cannot fail")
     });
 
-    // RecoverPrepared: needs a matching (PreparedState, Answer) pair, built
-    // (untimed) immediately before each timed call -- never a pre-built
-    // pool of `warmup+reps` pairs (same reasoning as `query_prepared_stats`
-    // above).
-    let recover_prepared_stats = measure_batched(
-        warmup,
-        reps,
-        || {
-            let prepared = prepare::<S, _>(&bundle.params, &bundle.matrix, &bundle.hint, &mut rng);
-            let (q, st) = query_prepared::<S>(&bundle.params, prepared, index)
-                .expect("query_prepared at a self-checked config cannot fail");
-            let ans = answer(&bundle.db, &q).expect("answer at a self-checked config cannot fail");
-            (st, ans)
-        },
-        |(st, ans)| {
-            let (st, ans) = black_box((st, ans));
-            recover_prepared::<S>(&bundle.params, &st, &ans)
-                .expect("recover_prepared at a self-checked config cannot fail")
-        },
-    );
+    // RecoverPrepared: like Recover, a single self-checked (PreparedState,
+    // Answer) pair, built once outside the timer, is reused across every
+    // call -- recover_prepared only reads from its inputs (Θ(w), no matvec),
+    // never mutates or consumes them, so it is repeatable exactly as
+    // `measure`'s contract requires (unlike `query_prepared`, which
+    // consumes a `PreparedQuery` by value and so still needs
+    // `measure_batched`, above).
+    let recover_prepared_pair = {
+        let prepared = prepare::<S, _>(&bundle.params, &bundle.matrix, &bundle.hint, &mut rng);
+        let (q, st) = query_prepared::<S>(&bundle.params, prepared, index)
+            .expect("query_prepared at a self-checked config cannot fail");
+        let ans = answer(&bundle.db, &q).expect("answer at a self-checked config cannot fail");
+        (st, ans)
+    };
+    let recover_prepared_stats = measure(warmup, reps, || {
+        recover_prepared::<S>(
+            &bundle.params,
+            black_box(&recover_prepared_pair.0),
+            black_box(&recover_prepared_pair.1),
+        )
+        .expect("recover_prepared at a self-checked config cannot fail")
+    });
 
     let meta = RunMeta::from_env();
     let mut sink = CsvSink::open("t1_lwe_ops", HEADER)?;

@@ -39,8 +39,9 @@
 //! # Complexity
 //!
 //! `query`: `O(1)` amortised with a nonempty prepared queue, else
-//! `Θ(ρn)`. `finish`/`read_at_pin`: `Θ(|supp F ∩ cols(index)|)` (Rewind)
-//! `+ Θ(nw)` (Recover) `+ Θ(w)` (Replay). `apply_transcript`:
+//! `Θ(ρn)`. `finish`/`read_at_pin`: `Θ(|supp F ∩ cols(index)|)` multiply-adds
+//! plus a scan of every record of `F` (Rewind — see [`mod@crate::rewind`]'s
+//! module docs) `+ Θ(nw)` (Recover) `+ Θ(w)` (Replay). `apply_transcript`:
 //! `O(|trans|)`. `move_pin_by_patch`: `Θ(n·|supp F|)` plus `O(1)` per
 //! queued prepared pair per changed cell (§4.5/§8.2).
 //!
