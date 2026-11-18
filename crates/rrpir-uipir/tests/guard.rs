@@ -359,3 +359,37 @@ fn in_flight_queries_across_a_triggered_run() {
     fx.read(5, false, "fresh after run");
     fx.read(6, true, "prepared after run");
 }
+
+/// A cell that was settled and changed again re-enters at the back of the
+/// arrival order, not at its old place.
+#[test]
+fn a_re_entered_cell_is_young_again() {
+    let mut fx = fixture::<Frodo>(33);
+    // Cap 5 cells, low-water 4: a run settles two cells, one record.
+    fx.client
+        .set_storage_guard(Some(StorageGuard::new(5).with_low_water(4)));
+    let bump = |fx: &Fixture<Frodo>, r: u32, by: u32| Update {
+        index: r,
+        value: fx.oracle.get(r).iter().map(|&c| (c + by) % 256).collect(),
+    };
+    // Every cell of each record changes (+1/+2), so 2 cells per record.
+    let b = bump(&fx, 5, 1);
+    fx.apply(&[b]);
+    let b = bump(&fx, 11, 1);
+    fx.apply(&[b]);
+    let cells = [
+        CellId { record: 5, cell: 0 },
+        CellId { record: 5, cell: 1 },
+    ];
+    fx.client.settle_cells(&cells).unwrap();
+    let b = bump(&fx, 5, 2); // record 5 re-enters, younger than record 11
+    fx.apply(&[b]);
+    assert_eq!(fx.client.staleness().support(), 4);
+    let b = bump(&fx, 2, 1);
+    let counts = fx.apply(&[b]); // 6 > 5: settle the 2 oldest cells
+    assert_eq!((counts.runs, counts.settled_cells), (1, 2));
+    let mut stale: Vec<u32> = fx.client.staleness().records().map(|(r, _)| r).collect();
+    stale.sort_unstable();
+    assert_eq!(stale, vec![2, 5], "record 11 was oldest and is settled");
+    fx.assert_invariant("re-entry");
+}

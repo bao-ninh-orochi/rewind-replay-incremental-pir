@@ -83,7 +83,7 @@ use crate::replay::replay;
 use crate::rewind::{rewind, rewind_restricted};
 use crate::server::{GrowthEvent, ServerAnswer, SetupPublic};
 use crate::settle::{FinishCounts, Finished, SettleRule, SettleTracker, TouchModel};
-use crate::staleness::{CellId, Staleness};
+use crate::staleness::{CellId, Staleness, Transition};
 use crate::transcript::{Transcript, bounds_of};
 use rand::CryptoRng;
 use rrpir_lwe::{
@@ -246,6 +246,17 @@ impl GuardState {
             totals: GuardCounts::default(),
         }
     }
+
+    /// Feed one `F` membership change. Every entry advances the tracker's
+    /// (otherwise unused) touch counter, so each entry has a distinct `snap`
+    /// and a cell that left `F` and re-entered is told apart from its old
+    /// queue entry, which becomes a tombstone: arrival order stays exact.
+    fn observe(&mut self, cell: CellId, change: Transition) {
+        self.order.observe(cell, change);
+        if change == Transition::Entered {
+            self.order.touch(0);
+        }
+    }
 }
 
 impl<S: LweScheme> Client<S> {
@@ -352,7 +363,7 @@ impl<S: LweScheme> Client<S> {
                     tr.observe(cell, change);
                 }
                 if let Some(g) = guard.as_mut() {
-                    g.order.observe(cell, change);
+                    g.observe(cell, change);
                 }
             })?;
         }
