@@ -922,16 +922,24 @@ fn section_t4(source: &dyn CsvSource) -> Section {
 const T5_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("lwe_dim", "n"),
+    ("records_per_row", "ℓ"),
+    ("touch", "touch"),
     ("trace", "trace"),
     ("policy", "policy"),
-    ("q_max", "Q max"),
+    ("theta", "θ"),
+    ("semantics", "semantics"),
     ("queries", "queries"),
     ("first_move_query", "first move (query #)"),
-    ("first_move_at", "first move (event #)"),
     ("moves", "moves"),
-    ("total_cost", "total cost"),
-    ("opt_cost", "offline OPT"),
-    ("ratio", "ratio"),
+    ("maintain_entries", "F entries"),
+    ("rewind_ops", "rewind cells"),
+    ("settled_cells", "settled cells"),
+    ("peak_support", "peak |supp F|"),
+    ("total_madds", "total (madds)"),
+    ("opt_cell_madds", "per-cell OPT"),
+    ("opt_whole_madds", "whole-state OPT"),
+    ("ratio_cell_opt", "ratio / per-cell OPT"),
+    ("ratio_whole_opt", "ratio / whole-state OPT"),
 ];
 
 fn section_t5(source: &dyn CsvSource) -> Section {
@@ -1364,6 +1372,29 @@ mod tests {
         assert!(section.markdown.contains("99.5"), "{}", section.markdown);
         // n-1 = 1275-1 = 1274.
         assert!(section.markdown.contains("1274"), "{}", section.markdown);
+    }
+
+    /// T5's column list is the schema `t5_pin_policy` writes (`sim_rows`):
+    /// every name in it must be a real column of that bench's header.
+    #[test]
+    fn t5_columns_exist_in_the_bench_schema() {
+        let header: Vec<&str> = crate::sim_rows::SIM_COLUMNS
+            .iter()
+            .copied()
+            .chain(["config", "lwe_dim", "records_per_row", "trace", "q_max"])
+            .collect();
+        for (name, _) in T5_COLUMNS {
+            assert!(header.contains(name), "T5 column {name} is not written");
+        }
+        let row: Vec<String> = (0..header.len()).map(|i| format!("v{i}")).collect();
+        let csv = format!("{}\n{}\n", header.join(","), row.join(","));
+        let section = section_t5(&MemorySource(&[("t5_pin_policy", &csv)]));
+        assert!(
+            !section.markdown.contains("not run"),
+            "{}",
+            section.markdown
+        );
+        assert!(section.markdown.contains("ratio / per-cell OPT"));
     }
 
     #[test]
