@@ -1,6 +1,6 @@
 //! `t1_staleness_ops` -- the staleness-update half of Table 1 (Sec. 8.1):
 //! `DBMutation`, transcript entries/bytes, `StalenessUpdate`, `Rewind`
-//! (client-full, client-restricted, server), `Replay`, and patch-per
+//! (client-full, client-restricted), `Replay`, and patch-per
 //! -changed-cell costs (client move, server hint service, prepared-pair
 //! repair). Paper config ID `T1` (`docs/paper-numbers.md`); the base
 //! -scheme half is `t1_lwe_ops`.
@@ -89,12 +89,27 @@
 //! running hint/queue this bench itself tracks (for the next grid point)
 //! is advanced exactly once, untimed, outside the timed calls.
 //!
-//! `rewind_server_ns` is not measured separately from `rewind_full_ns`:
-//! `Server::answer_rewound` runs the identical `rewind` call after an
-//! excluded `Answer` computation, so the same value is written into both
-//! columns (as in `f2_staleness_curve`).
+//! **Server-side Rewind has no column of its own.** `Server::answer_rewound`
+//! runs the identical `rewind` call (full, over the server's tracked
+//! `Staleness`) after an `Answer` that is excluded from this section, so a
+//! "server Rewind" column would be a second copy of `rewind_full_*`; the
+//! earlier `rewind_server_*` columns were exactly that and are gone. Read the
+//! server's Rewind off `rewind_full_*`.
+//!
+//! **The lazy form.** `recover_lazy` (the secret-side correction of N1 R1: no
+//! `Rewind`, no `Replay`) is timed as its own quantity, full (every cell of
+//! `F` handed in) and restricted (only `index`'s residue class), next to
+//! plain `recover` on the same query; `lazy_*_ns_per_cell` is the increment
+//! over `recover` per changed cell `c` (the same denominator as the Rewind
+//! columns). `theta_time_*` is `ceil(patch_ns_per_cell / rewind_ns_per_cell)`
+//! per spread and grid point, the threshold `theta` of the per-cell rule for
+//! that rewind variant (and for the lazy form), so the report needs no second
+//! source for the rule's price ratio.
 //!
 //! # Self-checks
+//!
+//! Phase B also decodes the current record through `recover_lazy` (full and
+//! restricted) at every grid point and asserts it equals the live database.
 //!
 //! Phase A: after applying the batch, a fresh `Client` folds the same
 //! transcript and its `version()` matches the server's. Phase B: at every
@@ -139,7 +154,7 @@ use rrpir_bench::staleness_build::{GrowingStaleness, Spread, full_record_batch, 
 use rrpir_bench::workload::{random_records, seeded_rng};
 use rrpir_lwe::{
     CellDelta, Database, Frodo, Hint, LweScheme, Setup, Simple, patch_hint, prepare, query,
-    random_seed, recover, repair_prepared, setup_parallel,
+    random_seed, recover, recover_lazy, repair_prepared, setup_parallel,
 };
 use rrpir_uipir::{
     Client, Server, Staleness, TranscriptBounds, decode, encode, entry_bits, replay, rewind,
@@ -203,10 +218,20 @@ const HEADER: &[&str] = &[
     "rewind_restricted_median_ns", "rewind_restricted_mean_ns", "rewind_restricted_min_ns",
     "rewind_restricted_max_ns", "rewind_restricted_stddev_ns", "rewind_restricted_ns_per_cell",
     "restricted_ops",
-    "rewind_server_median_ns", "rewind_server_mean_ns", "rewind_server_min_ns",
-    "rewind_server_max_ns", "rewind_server_stddev_ns",
     "replay_median_ns", "replay_mean_ns", "replay_min_ns", "replay_max_ns", "replay_stddev_ns",
     "patch_ns_per_cell", "service_patch_ns_per_cell", "repair_ns_per_cell_per_pair",
+    // The lazy (secret-side) form of the correction, `recover_lazy`: no
+    // Rewind, no Replay. `recover_base_*` is plain `recover` on the same
+    // query (the n*w part the lazy form shares), `lazy_*` the whole lazy
+    // decode, so `lazy_*_ns_per_cell` = (lazy median - recover median) / c.
+    "recover_base_median_ns",
+    "lazy_full_median_ns", "lazy_full_mean_ns", "lazy_full_min_ns", "lazy_full_max_ns",
+    "lazy_full_stddev_ns", "lazy_full_ns_per_cell",
+    "lazy_restricted_median_ns", "lazy_restricted_mean_ns", "lazy_restricted_min_ns",
+    "lazy_restricted_max_ns", "lazy_restricted_stddev_ns", "lazy_restricted_ns_per_cell",
+    "lazy_restricted_cells",
+    // The price ratios BE(theta) needs, theta = ceil(patch / rewind) per cell.
+    "theta_time_full", "theta_time_restricted", "theta_time_lazy_full",
 ];
 
 fn stats_fields(s: &Stats) -> [String; 5] {
@@ -217,6 +242,18 @@ fn stats_fields(s: &Stats) -> [String; 5] {
         s.max_ns.to_string(),
         s.stddev_ns.to_string(),
     ]
+}
+
+/// `theta_time = ceil(patch_ns_per_cell / rewind_ns_per_cell)`: the
+/// threshold of the per-cell rule `BE(theta)` (N1 R2) for these two measured
+/// per-cell prices; `-` if the denominator is not a positive finite number
+/// (a lazy per-cell cost measured as a difference can be noise-sized).
+fn theta_time(patch_ns_per_cell: f64, rewind_ns_per_cell: f64) -> String {
+    if rewind_ns_per_cell.is_finite() && rewind_ns_per_cell > 0.0 && patch_ns_per_cell.is_finite() {
+        ((patch_ns_per_cell / rewind_ns_per_cell).ceil() as u64).to_string()
+    } else {
+        "-".to_string()
+    }
 }
 
 fn na5() -> [String; 5] {
@@ -491,11 +528,19 @@ fn run<S: LweScheme>(
         row.extend(na5()); // rewind_restricted
         row.push(String::new());
         row.push(String::new()); // restricted_ops
-        row.extend(na5()); // rewind_server
         row.extend(na5()); // replay
         row.push(String::new()); // patch_ns_per_cell
         row.push(String::new()); // service_patch_ns_per_cell
         row.push(String::new()); // repair_ns_per_cell_per_pair
+        row.push(String::new()); // recover_base_median_ns
+        row.extend(na5()); // lazy_full
+        row.push(String::new());
+        row.extend(na5()); // lazy_restricted
+        row.push(String::new());
+        row.push(String::new()); // lazy_restricted_cells
+        row.push(String::new()); // theta_time_full
+        row.push(String::new()); // theta_time_restricted
+        row.push(String::new()); // theta_time_lazy_full
         sink.row(&row)?;
 
         println!(
@@ -690,6 +735,89 @@ fn run<S: LweScheme>(
                 )
             });
 
+            // -- The lazy (secret-side) form: `recover_lazy` subtracts
+            // `gamma * (sA)[row]` per stale cell from `s*H`'s column, so there
+            // is no Rewind and no Replay. `recover_base` is plain `recover`
+            // on the same query and answer (the `n*w` part the lazy decode
+            // shares); the per-cell lazy cost is the difference over `c`.
+            // Inputs are prebuilt outside the timers: the full form is handed
+            // every cell of `F` (entries outside `cols(i)` cost an O(1)
+            // check each), the restricted form only the cells of `index`'s
+            // residue class, as the client does (`read_current_lazy`).
+            let all_cells = staleness.to_cell_deltas();
+            let class_cells: Vec<CellDelta> = staleness
+                .records_with_residue(ell, index % ell)
+                .flat_map(|(record, cells)| {
+                    cells.iter().map(move |&(cell, delta)| CellDelta {
+                        record,
+                        cell,
+                        delta,
+                    })
+                })
+                .collect();
+            let (lazy_record, lazy_madds) = recover_lazy::<S, _>(
+                &base.params,
+                &base.hint,
+                &query_state,
+                &ans_current.answer,
+                all_cells.iter().copied(),
+            )?;
+            assert_eq!(
+                lazy_record,
+                server.db().record(index),
+                "{}/{}: spread={spread:?} c={c}: recover_lazy (full) does not decode the current record",
+                cfg.name,
+                S::NAME
+            );
+            assert_eq!(
+                recover_lazy::<S, _>(
+                    &base.params,
+                    &base.hint,
+                    &query_state,
+                    &ans_current.answer,
+                    class_cells.iter().copied(),
+                )?
+                .0,
+                lazy_record,
+                "{}/{}: spread={spread:?} c={c}: restricted and full lazy decodes differ",
+                cfg.name,
+                S::NAME
+            );
+            debug_assert_eq!(lazy_madds, class_cells.len());
+            let recover_base_stats = measure(warmup, reps, || {
+                recover::<S>(
+                    black_box(&base.params),
+                    black_box(&base.hint),
+                    black_box(&query_state),
+                    black_box(&ans_current.answer),
+                )
+                .expect("recover on our own answer cannot fail")
+            });
+            let lazy_full_stats = measure(warmup, reps, || {
+                recover_lazy::<S, _>(
+                    black_box(&base.params),
+                    black_box(&base.hint),
+                    black_box(&query_state),
+                    black_box(&ans_current.answer),
+                    black_box(&all_cells).iter().copied(),
+                )
+                .expect("recover_lazy on our own answer cannot fail")
+            });
+            let lazy_restricted_stats = measure(warmup, reps, || {
+                recover_lazy::<S, _>(
+                    black_box(&base.params),
+                    black_box(&base.hint),
+                    black_box(&query_state),
+                    black_box(&ans_current.answer),
+                    black_box(&class_cells).iter().copied(),
+                )
+                .expect("recover_lazy on our own answer cannot fail")
+            });
+            let lazy_full_ns_per_cell =
+                (lazy_full_stats.median_ns - recover_base_stats.median_ns) / c as f64;
+            let lazy_restricted_ns_per_cell =
+                (lazy_restricted_stats.median_ns - recover_base_stats.median_ns) / c as f64;
+
             // -- patch_ns_per_cell: the patch half of Client::move_pin_by_patch
             // (H <- H + A*F, rrpir_lwe::patch_hint) timed directly, on a fresh
             // Hint clone sharing ONE PublicMatrix, built immediately before
@@ -794,11 +922,26 @@ fn run<S: LweScheme>(
             // still recorded in its own column, below, for reference.
             row.push((rewind_restricted_stats.median_ns / c as f64).to_string());
             row.push(restricted_ops.to_string());
-            row.extend(stats_fields(&rewind_full_stats)); // rewind_server: same call as rewind_full.
             row.extend(stats_fields(&replay_stats));
-            row.push((patch_stats.median_ns / c as f64).to_string());
+            let patch_ns_per_cell = patch_stats.median_ns / c as f64;
+            row.push(patch_ns_per_cell.to_string());
             row.push(service_patch_ns_per_cell.to_string());
             row.push(repair_ns_per_cell_per_pair.to_string());
+            row.push(recover_base_stats.median_ns.to_string());
+            row.extend(stats_fields(&lazy_full_stats));
+            row.push(lazy_full_ns_per_cell.to_string());
+            row.extend(stats_fields(&lazy_restricted_stats));
+            row.push(lazy_restricted_ns_per_cell.to_string());
+            row.push(class_cells.len().to_string());
+            row.push(theta_time(
+                patch_ns_per_cell,
+                rewind_full_stats.median_ns / c as f64,
+            ));
+            row.push(theta_time(
+                patch_ns_per_cell,
+                rewind_restricted_stats.median_ns / c as f64,
+            ));
+            row.push(theta_time(patch_ns_per_cell, lazy_full_ns_per_cell));
             spread_rows.push(row);
         }
 

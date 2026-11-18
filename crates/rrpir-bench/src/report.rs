@@ -453,8 +453,12 @@ const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
         "Rewind, restricted (ns/cell)",
     ),
     ("rewind_full_ns_per_cell", "Rewind, full (ns/cell)"),
-    ("rewind_server_median_ns", "Rewind, server (ns)"),
     ("replay_median_ns", "Replay (ns)"),
+    ("lazy_full_ns_per_cell", "lazy correction, full (ns/cell)"),
+    (
+        "lazy_restricted_ns_per_cell",
+        "lazy correction, restricted (ns/cell)",
+    ),
     ("patch_ns_per_cell", "patch, client (ns/cell)"),
     (
         "service_patch_ns_per_cell",
@@ -464,6 +468,9 @@ const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
         "repair_ns_per_cell_per_pair",
         "prepared-pair repair (ns/cell/pair)",
     ),
+    ("theta_time_full", "θ (patch/Rewind, full)"),
+    ("theta_time_restricted", "θ (patch/Rewind, restricted)"),
+    ("theta_time_lazy_full", "θ (patch/lazy, full)"),
 ];
 
 fn section_t1(source: &dyn CsvSource) -> Section {
@@ -755,6 +762,9 @@ const F2_COLUMNS: &[(&str, &str)] = &[
     ("recover_median_ns", "Recover (ns)"),
     ("replay_median_ns", "Replay (ns)"),
     ("client_total_ns", "client total (ns)"),
+    ("lazy_full_median_ns", "lazy decode, full (ns)"),
+    ("lazy_restricted_median_ns", "lazy decode, restricted (ns)"),
+    ("client_total_lazy_ns", "client total, lazy (ns)"),
 ];
 
 fn section_f2(source: &dyn CsvSource) -> Section {
@@ -1298,11 +1308,6 @@ mod tests {
             "rewind_restricted_stddev_ns",
             "rewind_restricted_ns_per_cell",
             "restricted_ops",
-            "rewind_server_median_ns",
-            "rewind_server_mean_ns",
-            "rewind_server_min_ns",
-            "rewind_server_max_ns",
-            "rewind_server_stddev_ns",
             "replay_median_ns",
             "replay_mean_ns",
             "replay_min_ns",
@@ -1311,6 +1316,9 @@ mod tests {
             "patch_ns_per_cell",
             "service_patch_ns_per_cell",
             "repair_ns_per_cell_per_pair",
+            "lazy_full_ns_per_cell",
+            "lazy_restricted_ns_per_cell",
+            "theta_time_full",
         ];
         let header: Vec<&str> = COMMON
             .iter()
@@ -1357,8 +1365,8 @@ mod tests {
         // fail.
         let phase_b_values: &[&str] = &[
             "uniform", "100", "2000", "2000", "2000", "2000", "0", "20", "1000", "1000", "1000",
-            "1000", "0", "10", "7", "3000", "3000", "3000", "3000", "0", "300", "300", "300",
-            "300", "0", "1000", "50", "2",
+            "1000", "0", "10", "7", "300", "300", "300", "300", "0", "1000", "50", "2", "0.5",
+            "0.4", "50",
         ];
         let phase_a_blank = vec![""; PHASE_B.len()];
         let phase_b_blank = vec![""; PHASE_A.len()];
