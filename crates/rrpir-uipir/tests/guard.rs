@@ -377,10 +377,7 @@ fn a_re_entered_cell_is_young_again() {
     fx.apply(&[b]);
     let b = bump(&fx, 11, 1);
     fx.apply(&[b]);
-    let cells = [
-        CellId { record: 5, cell: 0 },
-        CellId { record: 5, cell: 1 },
-    ];
+    let cells = [CellId { record: 5, cell: 0 }, CellId { record: 5, cell: 1 }];
     fx.client.settle_cells(&cells).unwrap();
     let b = bump(&fx, 5, 2); // record 5 re-enters, younger than record 11
     fx.apply(&[b]);

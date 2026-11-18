@@ -369,6 +369,12 @@ pub struct SimResult {
     pub first_move_query: Option<u32>,
     /// Number of `Query` events in the trace.
     pub queries: u32,
+    /// Of `settled_cells`, those settled by the storage guard
+    /// ([`crate::cell_sim::Guard`]) rather than by a rule; `0` without one.
+    pub guard_settled_cells: u64,
+    /// Fresh hints the guard took ([`crate::cell_sim::Refill::Hint`]): each
+    /// empties `F` at zero multiply-adds; `0` without a guard.
+    pub fresh_hints: u64,
 }
 
 impl SimResult {
@@ -571,6 +577,8 @@ pub fn simulate_policy(events: &[Ev<'_>], model: &Model, policy: &mut impl PinPo
         first_move_at: st.first_move_at,
         first_move_query: st.first_move_query,
         queries,
+        guard_settled_cells: 0,
+        fresh_hints: 0,
     }
 }
 

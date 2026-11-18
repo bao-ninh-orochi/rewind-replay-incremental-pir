@@ -32,7 +32,11 @@
 //!   is exact for the model and never materialises a cell that does not
 //!   change. The whole-state optimum is the `O(T^2)` DP and runs only if
 //!   `opt_dp_work <= --opt-dp-limit`, else `-`; the per-cell optimum always
-//!   runs.
+//!   runs. `--guard-cells <u64|hint>` (with `--guard-low-water`) adds the
+//!   storage-guard policies (`per-cell-be`/`per-cell-never` with
+//!   `+guard-settle`/`+guard-hint`; `docs/t7-trace.md`), outside the
+//!   competitive model; the derived layout, `hint_bytes`, `L` and `c_x` are
+//!   printed.
 //! - `clock` (`results/t7_clock.csv`) and `archive` (`results/t7_archive.csv`):
 //!   see their functions' docs.
 //!
@@ -42,14 +46,16 @@
 //! `--q-grid` is `1,10,100,1000,10000` (`1,5,20` for `dev-*`).
 
 use clap::Parser;
-use rrpir_bench::cell_sim::{Rule, opt_cell, parse_touch, simulate_rule};
+use rrpir_bench::cell_sim::{Guard, Refill, Rule, opt_cell, parse_touch, simulate_rule};
 use rrpir_bench::cli::CommonArgs;
 use rrpir_bench::configs::{PaperConfig, SchemeKind, by_name};
 use rrpir_bench::csv::CsvSink;
 use rrpir_bench::env::RunMeta;
 use rrpir_bench::ethdiff::{self, BLOCKS_PER_DAY, EthDiffTrace, EventStore, query_schedule};
 use rrpir_bench::measure::{CacheEvictor, Stats, measure};
-use rrpir_bench::sim_rows::{Optima, PriceArgs, SIM_COLUMNS, sim_fields};
+use rrpir_bench::sim_rows::{
+    GuardCells, HINT_CAP_LAMBDA, HintGeometry, Optima, PriceArgs, SIM_COLUMNS, sim_fields,
+};
 use rrpir_bench::t5_sim::{Model, Price, opt_dp, opt_dp_work};
 use rrpir_bench::t7_replay::{block_updates, most_changed_record, process_rss_bytes};
 use rrpir_bench::workload::{random_records, seeded_rng};
@@ -60,7 +66,7 @@ use rrpir_lwe::{
 use rrpir_timetravel::TimeTravelClient;
 use rrpir_uipir::{
     BreakEven, Client, Decision, Never, Pending, PinPolicy, PolicyEvent, Server, ServerAnswer,
-    SettleRule, SetupPublic, Transcript, TranscriptBounds, encode,
+    SettleRule, SetupPublic, THETA_NEVER, Transcript, TranscriptBounds, encode,
 };
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -96,6 +102,22 @@ struct Cli {
     /// Override the number of records `N` (default: the trace's id space).
     #[arg(long)]
     num_records: Option<u32>,
+
+    /// Ops mode: add the storage-guard policies (`per-cell-be` and
+    /// `per-cell-never`, each with `guard-settle` and `guard-hint`) with a cap
+    /// on `|supp F|` of this many cells, or `hint`: the number of cells at
+    /// which `F` reaches the hint's size, `c_x = ceil((n*omega*log2 q +
+    /// lambda)/L)` with `L = ceil(log2(N*w)) + ceil(log2(2p-1))` and `lambda =
+    /// 128` (the value used is printed and written as `guard_cells`). The
+    /// guard is outside the competitive model: the optimum columns stay those
+    /// of the unguarded model.
+    #[arg(long)]
+    guard_cells: Option<String>,
+
+    /// Ops mode: the support a guard-settle run goes down to, as a fraction
+    /// of the cap (`guard-hint` empties `F`).
+    #[arg(long, default_value_t = 0.5)]
+    guard_low_water: f64,
 
     /// Which stale cells a query touches: `restricted` (default) or `full`.
     #[arg(long, default_value = "restricted")]
@@ -142,6 +164,9 @@ const OPS_PER_DAY: &[&str] = &[
     "maintain_per_day",
     "rewind_per_day",
     "settled_per_day",
+    "guard_settled_per_day",
+    "fresh_hints_per_day",
+    "fresh_hint_bytes_per_day",
 ];
 
 fn ops_header() -> Vec<&'static str> {
@@ -241,6 +266,14 @@ fn run_ops(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = by_name(&cli.common.config)?;
     let n_records = cli.num_records.unwrap_or(trace.n_accounts).max(1);
+    if n_records < trace.n_accounts {
+        return Err(format!(
+            "--num-records {n_records} is below the trace's id space {}: account ids keep \
+             their values, so N must cover them",
+            trace.n_accounts
+        )
+        .into());
+    }
     let (config, layout) = cfg.resolve_shape(cli.common.lwe_dim, n_records, BALANCE_RECORD_BITS)?;
     let n = config.lwe_dim();
     let ell = layout.records_per_row();
@@ -254,6 +287,27 @@ fn run_ops(
     };
     let time_price = cli.prices.time_price();
     let madds = Price::madds(n);
+    let geometry = HintGeometry::new(
+        n,
+        layout.cols(),
+        layout.num_records(),
+        k,
+        config.plaintext_bits(),
+    );
+    println!(
+        "  layout: N={n_records} ell={ell} rows={} cols(omega)={} plaintext_bits={} k={k} n={n} \
+         hint_bytes={} L={} c_x={} (c_x = ceil((n*omega*{} + {HINT_CAP_LAMBDA})/L))",
+        layout.rows(),
+        layout.cols(),
+        config.plaintext_bits(),
+        geometry.hint_bytes,
+        geometry.entry_bits,
+        geometry.c_x,
+        rrpir_bench::sim_rows::LOG2_Q,
+    );
+    if !(0.0..=1.0).contains(&cli.guard_low_water) {
+        return Err("--guard-low-water must be a fraction in [0, 1]".into());
+    }
 
     let mut rules = vec![
         Rule::Eager,
@@ -268,6 +322,24 @@ fn run_ops(
         && t != 1
     {
         rules.push(Rule::CellBreakEven(t));
+    }
+    if let Some(spec) = &cli.guard_cells {
+        let cap = GuardCells::parse(spec)
+            .ok_or("--guard-cells must be a number of cells or `hint`")?
+            .resolve(&geometry);
+        println!(
+            "  storage guard: cap {cap} cells, low-water {} cells (fraction {})",
+            Guard::new(cap, cli.guard_low_water, Refill::Settle).low_water,
+            cli.guard_low_water
+        );
+        for theta in [u64::from(n), THETA_NEVER] {
+            for refill in [Refill::Settle, Refill::Hint] {
+                rules.push(Rule::Guarded {
+                    theta,
+                    guard: Guard::new(cap, cli.guard_low_water, refill),
+                });
+            }
+        }
     }
 
     let store = EventStore::new(trace);
@@ -324,7 +396,10 @@ fn run_ops(
             let t1 = Instant::now();
             let result = simulate_rule(&events, &model, rule);
             let online = result.priced(&madds);
-            let own = if rule.net_semantics() {
+            // A guarded run is outside the model the optima bound.
+            let own = if rule.guard().is_some() {
+                None
+            } else if rule.net_semantics() {
                 opt_w
             } else {
                 Some(opt_c)
@@ -371,6 +446,7 @@ fn run_ops(
                 &result,
                 time_price.as_ref(),
                 &optima,
+                Some(&geometry),
             ));
             let per_day = |x: f64| (x / days.max(f64::MIN_POSITIVE)).to_string();
             row.push(per_day(result.total_cost as f64));
@@ -381,14 +457,37 @@ fn run_ops(
             row.push(per_day(result.counts.maintain as f64));
             row.push(per_day(result.counts.rewind as f64));
             row.push(per_day(result.settled_cells as f64));
+            let guarded = rule.guard().is_some();
+            row.push(if guarded {
+                per_day(result.guard_settled_cells as f64)
+            } else {
+                "-".to_string()
+            });
+            row.push(if guarded {
+                per_day(result.fresh_hints as f64)
+            } else {
+                "-".to_string()
+            });
+            row.push(if guarded {
+                per_day(result.fresh_hints as f64 * geometry.hint_bytes as f64)
+            } else {
+                "-".to_string()
+            });
             assert_eq!(row.len(), hdr.len());
             sink.row(&row)?;
             println!(
-                "    {:12} theta={:>6}  rewind {:>14}  settled {:>12}  madds/day {:>14.4e}  ({:.1?})",
+                "    {:28} theta={:>6}  rewind {:>14}  settled {:>12}  fresh hints {:>6}  peak {:>10}  madds/day {:>14.4e}  ({:.1?})",
                 rule.name(),
-                rule.theta().map_or("-".to_string(), |t| t.to_string()),
+                rule.theta()
+                    .map_or("-".to_string(), |t| if t == THETA_NEVER {
+                        "inf".to_string()
+                    } else {
+                        t.to_string()
+                    }),
                 result.counts.rewind,
                 result.settled_cells,
+                result.fresh_hints,
+                result.peak_support,
                 result.total_cost as f64 / days,
                 t1.elapsed()
             );

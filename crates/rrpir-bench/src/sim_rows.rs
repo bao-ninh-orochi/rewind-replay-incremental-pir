@@ -30,10 +30,21 @@
 //! (`opt_cell_ns`, `opt_whole_ns`, `ratio_cell_opt_ns`,
 //! `ratio_whole_opt_ns`). A column that does not apply is `-`.
 //!
+//! **Storage-guard columns** (see [`crate::cell_sim::Guard`]; the guard is
+//! outside the competitive model, so the optima columns stay those of the
+//! unguarded model): `guard_cells` (the cap on `|supp F|`, in cells) and
+//! `guard_low_water` (cells a settle run goes down to), `guard_settled_cells`
+//! (of `settled_cells`, those the guard forced), `fresh_hints` (fresh hints
+//! taken by a `guard-hint` policy) and `fresh_hint_bytes` (`fresh_hints ×
+//! hint_bytes`), `hint_bytes` (the layout's hint, `n·ω·4` bytes) and
+//! `entry_bits` (`L`, Proposition 4.6). The first five are `-` for a policy
+//! without a guard; the last two describe the layout and are `-` where there
+//! is none (T5). `peak_support` is the support after the guard ran.
+//!
 //! The optima are for the rent-plus-settle cost only; maintenance is common
 //! to every schedule that keeps `F` and is not part of them.
 
-use crate::cell_sim::{Rule, theta_from_prices};
+use crate::cell_sim::{Refill, Rule, theta_from_prices};
 use crate::t5_sim::{Model, Price, SimResult};
 use clap::Args;
 use rrpir_uipir::TouchModel;
@@ -105,7 +116,88 @@ pub const SIM_COLUMNS: &[&str] = &[
     "opt_whole_ns",
     "ratio_cell_opt_ns",
     "ratio_whole_opt_ns",
+    "guard_cells",
+    "guard_low_water",
+    "guard_settled_cells",
+    "fresh_hints",
+    "fresh_hint_bytes",
+    "hint_bytes",
+    "entry_bits",
 ];
+
+/// The layout-derived constants of the guard columns, and the guard's `hint`
+/// cap, for one `(config, N)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HintGeometry {
+    /// The hint's size in bytes: `n · ω · 4` (`q = 2^32`, `u32` entries).
+    pub hint_bytes: u64,
+    /// `L = ⌈log2(N·w)⌉ + ⌈log2(2p−1)⌉`: bits of one transcript entry
+    /// (Proposition 4.6, `rrpir_uipir::entry_bits`).
+    pub entry_bits: u32,
+    /// `c_x = ⌈(n·ω·log2 q + λ) / L⌉`: the number of `F` entries that fill the
+    /// size of a hint (plus the slack `λ`), the cap `--guard-cells hint`
+    /// names.
+    pub c_x: u64,
+}
+
+/// `λ` of `c_x`: the slack (bits) added to the hint's size, 128.
+pub const HINT_CAP_LAMBDA: u64 = 128;
+
+/// `log2 q` of the implementation (`q = 2^32`).
+pub const LOG2_Q: u64 = 32;
+
+impl HintGeometry {
+    /// For LWE dimension `n`, `ω` columns, `N` records of `w` cells and
+    /// plaintext modulus `p = 2^plaintext_bits`:
+    /// `hint_bytes = n·ω·4`, `L = ⌈log2(N·w)⌉ + ⌈log2(2p−1)⌉`,
+    /// `c_x = ⌈(n·ω·log2 q + λ)/L⌉` with `λ = 128`.
+    pub fn new(
+        n: u32,
+        omega: u32,
+        num_records: u32,
+        record_cells: u32,
+        plaintext_bits: u32,
+    ) -> Self {
+        let entry_bits = rrpir_uipir::entry_bits(num_records, record_cells, plaintext_bits);
+        let hint_bits = u128::from(n) * u128::from(omega) * u128::from(LOG2_Q);
+        let l = u128::from(entry_bits.max(1));
+        let c_x = (hint_bits + u128::from(HINT_CAP_LAMBDA)).div_ceil(l);
+        Self {
+            hint_bytes: u64::from(n) * u64::from(omega) * (LOG2_Q / 8),
+            entry_bits,
+            c_x: u64::try_from(c_x).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// What `--guard-cells` names: a number of cells, or the hint's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardCells {
+    /// An explicit cap, in cells.
+    Count(u64),
+    /// `c_x`, the number of cells at which `F` reaches the hint's size
+    /// ([`HintGeometry::c_x`]).
+    Hint,
+}
+
+impl GuardCells {
+    /// Parse `<u64>` or `hint`.
+    pub fn parse(s: &str) -> Option<Self> {
+        if s == "hint" {
+            Some(Self::Hint)
+        } else {
+            s.parse().ok().map(Self::Count)
+        }
+    }
+
+    /// The cap in cells for a layout.
+    pub fn resolve(self, g: &HintGeometry) -> u64 {
+        match self {
+            Self::Count(c) => c,
+            Self::Hint => g.c_x,
+        }
+    }
+}
 
 /// The optima available for one `(trace, setting)`, in both price triples.
 /// `None` = not computed.
@@ -154,7 +246,9 @@ pub fn sim_fields(
     result: &SimResult,
     time_price: Option<&Price>,
     opt: &Optima,
+    geometry: Option<&HintGeometry>,
 ) -> Vec<String> {
+    let guard = rule.guard();
     let madds = Price::madds(model.n);
     let online_madds = result.priced(&madds);
     let (total_ns, ratio_cell_ns, ratio_whole_ns) = match time_price {
@@ -209,6 +303,21 @@ pub fn sim_fields(
         opt_or_dash(opt.whole_ns),
         ratio_cell_ns,
         ratio_whole_ns,
+        guard.map_or_else(dash, |g| g.cap.to_string()),
+        guard.map_or_else(dash, |g| match g.refill {
+            Refill::Settle => g.low_water.to_string(),
+            Refill::Hint => "0".to_string(),
+        }),
+        guard.map_or_else(dash, |_| result.guard_settled_cells.to_string()),
+        guard.map_or_else(dash, |_| result.fresh_hints.to_string()),
+        match (guard, geometry) {
+            (Some(_), Some(g)) => {
+                (u128::from(result.fresh_hints) * u128::from(g.hint_bytes)).to_string()
+            }
+            _ => dash(),
+        },
+        geometry.map_or_else(dash, |g| g.hint_bytes.to_string()),
+        geometry.map_or_else(dash, |g| g.entry_bits.to_string()),
     ]
 }
 
@@ -217,12 +326,71 @@ mod tests {
     use super::*;
     use crate::t5_sim::{Model, one_new_cell_per_query};
 
+    /// `c_x = ceil((n·ω·32 + 128)/L)`, `L = ceil(log2(N·w)) + ceil(log2(2p−1))`,
+    /// by hand: n=2, ω=3, N=10, w=10, p=2^4 gives `L = 7 + 5 = 12`, hint
+    /// 192 bits (24 bytes), `c_x = ceil(320/12) = 27`.
+    #[test]
+    fn hint_geometry_follows_the_formula() {
+        let g = HintGeometry::new(2, 3, 10, 10, 4);
+        assert_eq!((g.entry_bits, g.hint_bytes, g.c_x), (12, 24, 27));
+        assert_eq!(GuardCells::parse("hint"), Some(GuardCells::Hint));
+        assert_eq!(GuardCells::parse("500"), Some(GuardCells::Count(500)));
+        assert_eq!(GuardCells::parse("x"), None);
+        assert_eq!(GuardCells::Hint.resolve(&g), 27);
+        assert_eq!(GuardCells::Count(5).resolve(&g), 5);
+    }
+
+    /// The guard columns: `-` without a guard, exact counts with one, and
+    /// `fresh_hint_bytes = fresh_hints × hint_bytes`.
+    #[test]
+    fn guard_columns_are_filled_only_for_guarded_rules() {
+        use crate::cell_sim::{Guard, Refill};
+        let t = one_new_cell_per_query(20);
+        let m = Model::full(4);
+        let g = HintGeometry::new(4, 1, 100, 1, 8);
+        let rule = Rule::Guarded {
+            theta: u64::MAX,
+            guard: Guard::new(6, 0.5, Refill::Hint),
+        };
+        let r = crate::cell_sim::simulate_rule(&t.view(), &m, rule);
+        assert_eq!(r.fresh_hints, 2, "7th and 14th arrival");
+        let f = sim_fields(rule, &m, &r, None, &Optima::default(), Some(&g));
+        let at = |name: &str| &f[SIM_COLUMNS.iter().position(|c| *c == name).unwrap()];
+        assert_eq!(at("policy"), "per-cell-never+guard-hint");
+        assert_eq!(at("guard_cells"), "6");
+        assert_eq!(at("fresh_hints"), "2");
+        assert_eq!(at("fresh_hint_bytes"), "32"); // 2 × (4·1·4 bytes)
+        assert_eq!(at("hint_bytes"), "16");
+        assert_eq!(at("guard_settled_cells"), "0");
+        assert_eq!(at("settle_ops"), "0");
+        let plain = crate::cell_sim::simulate_rule(&t.view(), &m, Rule::CellBreakEven(4));
+        let f = sim_fields(
+            Rule::CellBreakEven(4),
+            &m,
+            &plain,
+            None,
+            &Optima::default(),
+            Some(&g),
+        );
+        let at = |name: &str| &f[SIM_COLUMNS.iter().position(|c| *c == name).unwrap()];
+        assert_eq!(at("guard_cells"), "-");
+        assert_eq!(at("fresh_hint_bytes"), "-");
+        assert_eq!(at("entry_bits"), &g.entry_bits.to_string());
+    }
+
     #[test]
     fn fields_match_the_column_list_and_dash_what_is_missing() {
         let t = one_new_cell_per_query(5);
         let m = Model::full(4);
         let r = crate::cell_sim::simulate_rule(&t.view(), &m, Rule::CellBreakEven(4));
-        let f = sim_fields(Rule::CellBreakEven(4), &m, &r, None, &Optima::default());
+        let f = sim_fields(
+            Rule::CellBreakEven(4),
+            &m,
+            &r,
+            None,
+            &Optima::default(),
+            None,
+        );
         assert_eq!(f.len(), SIM_COLUMNS.len());
         let at = |name: &str| &f[SIM_COLUMNS.iter().position(|c| *c == name).unwrap()];
         assert_eq!(at("policy"), "per-cell-be");
@@ -242,7 +410,7 @@ mod tests {
             cell_ns: Some(1.0),
             whole_ns: None,
         };
-        let f = sim_fields(Rule::CellBreakEven(4), &m, &r, Some(&p), &o);
+        let f = sim_fields(Rule::CellBreakEven(4), &m, &r, Some(&p), &o, None);
         let at = |name: &str| &f[SIM_COLUMNS.iter().position(|c| *c == name).unwrap()];
         assert_eq!(at("ratio_cell_opt"), "1");
         assert_eq!(at("ratio_whole_opt"), "inf");
