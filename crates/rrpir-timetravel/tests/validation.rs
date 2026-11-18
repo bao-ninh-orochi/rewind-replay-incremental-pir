@@ -125,7 +125,7 @@ fn malformed_transcript_after_a_pin_move_is_a_typed_error_and_changes_nothing() 
 
     // Nothing moved: not the inner client, not the index, not the reach.
     assert_eq!(tt.inner().version(), 1);
-    assert_eq!(tt.inner().pin(), 1);
+    assert_eq!(tt.inner().pin(), Some(1));
     assert_eq!(tt.reach(), 0..=1);
 
     // And the client is still usable: the server's real v2 applies.

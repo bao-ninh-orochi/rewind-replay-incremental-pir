@@ -160,17 +160,27 @@ pub enum UipirError {
     /// [`crate::Client::finish`]/`read_at_pin`/`finish_rewound`: `p` is a
     /// precomputed-query [`crate::Pending`] that was issued at a pin the
     /// client has since moved away from (`move_pin_by_patch` or
-    /// `move_pin_by_download`). Its cached decode material (`c = s·H`)
-    /// was computed against the *old* hint; finishing it against the
-    /// current one would silently decode garbage rather than error. A
-    /// fresh (non-precomputed) `Pending` is never affected by this and
-    /// always decodes correctly across a pin move.
+    /// `move_pin_by_download`, or a partial settle, which leaves no single
+    /// pin: `None`). Its cached decode material (`c = s·H`) was computed
+    /// against the *old* hint; finishing it against the current one would
+    /// silently decode garbage rather than error. A fresh
+    /// (non-precomputed) `Pending` is never affected by this and always
+    /// decodes correctly across a pin move or a settle.
     PreparedQueryStale {
-        /// The pin the client had when `p` was issued.
-        issued_at_pin: u32,
-        /// The client's pin now.
-        current_pin: u32,
+        /// The pin the client had when `p` was issued (`None`: its hint
+        /// described no single version).
+        issued_at_pin: Option<u32>,
+        /// The client's pin now (`None`: no single version).
+        current_pin: Option<u32>,
     },
+    /// [`crate::Client::finish_rewound`]/`read_at_pin_rewound`: the client
+    /// has settled some cells individually, so its hint describes no single
+    /// version and [`crate::Client::pin`] is `None`. Server-side `Rewind`
+    /// ([`crate::Server::answer_rewound`]) rewinds to a *version* the server
+    /// tracks and cannot know the client's per-cell `F`; such an answer
+    /// cannot be decoded here. Use a client-side `Rewind`, or move the pin
+    /// by patching/downloading first.
+    NoSingleVersionPin,
     /// [`crate::Client::finish`]/`read_at_pin`/`finish_rewound`: `p` was
     /// issued under a different [`crate::HintEpoch`] than the client's
     /// current one -- the client's hint or whole deployment was replaced
@@ -265,9 +275,22 @@ impl fmt::Display for UipirError {
             Self::PreparedQueryStale {
                 issued_at_pin,
                 current_pin,
-            } => write!(
+            } => {
+                let show = |v: &Option<u32>| match v {
+                    Some(pin) => format!("pin {pin}"),
+                    None => "no single-version pin".to_string(),
+                };
+                write!(
+                    f,
+                    "prepared query issued at {} is stale: the client is now at {}",
+                    show(issued_at_pin),
+                    show(current_pin)
+                )
+            }
+            Self::NoSingleVersionPin => write!(
                 f,
-                "prepared query issued at pin {issued_at_pin} is stale: current pin is {current_pin}"
+                "the client's hint describes no single version (cells were settled \
+                 individually): a server-rewound answer cannot be decoded"
             ),
             Self::HintEpochChanged { issued, current } => write!(
                 f,
@@ -361,9 +384,14 @@ mod tests {
             UipirError::TrailingBytes,
             UipirError::ZeroCellCount,
             UipirError::PreparedQueryStale {
-                issued_at_pin: 0,
-                current_pin: 3,
+                issued_at_pin: Some(0),
+                current_pin: Some(3),
             },
+            UipirError::PreparedQueryStale {
+                issued_at_pin: Some(0),
+                current_pin: None,
+            },
+            UipirError::NoSingleVersionPin,
             UipirError::HintEpochChanged {
                 issued: epoch(0, 0),
                 current: epoch(0, 1),

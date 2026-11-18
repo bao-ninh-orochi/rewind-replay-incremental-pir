@@ -126,7 +126,7 @@ fn prop_5_2_clients_follow_resize() {
     assert_eq!(client.inner().version(), server.version());
     assert_eq!(
         client.inner().pin(),
-        0,
+        Some(0),
         "resize's version, before the batch bumped it"
     );
 

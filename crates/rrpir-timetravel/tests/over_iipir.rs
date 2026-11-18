@@ -593,7 +593,7 @@ fn resize_inside_window() {
 
     assert_eq!(
         tt.inner().pin(),
-        version_before_resize,
+        Some(version_before_resize),
         "a resize's pin is the version it happened at (paper §6.3)"
     );
 

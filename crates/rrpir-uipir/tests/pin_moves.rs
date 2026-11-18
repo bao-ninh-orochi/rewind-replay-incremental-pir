@@ -55,7 +55,7 @@ fn patch_move_equals_fresh_setup_on_current_db() {
         multiply_adds > 0,
         "some cells changed, so the patch must do work"
     );
-    assert_eq!(client.pin(), client.version());
+    assert_eq!(client.pin(), Some(client.version()));
     assert!(client.staleness().is_empty());
 
     // A fresh Setup on the current database, same seed.
@@ -103,7 +103,7 @@ fn download_move_decodes() {
     client
         .move_pin_by_download(service_hint, service_version)
         .unwrap();
-    assert_eq!(client.pin(), service_version);
+    assert_eq!(client.pin(), Some(service_version));
     assert!(client.staleness().is_empty());
 
     let mut rng = ChaCha20Rng::from_seed([61u8; 32]);
@@ -281,7 +281,7 @@ fn prepared_query_in_flight_across_pin_move_is_rejected() {
         let target = 2u32;
         // Consumes the queued prepared pair; issued while pin == 0.
         let pending = client.query(target, &mut rng).unwrap();
-        assert_eq!(client.pin(), 0);
+        assert_eq!(client.pin(), Some(0));
 
         let batch = [Update {
             index: target,
@@ -292,13 +292,13 @@ fn prepared_query_in_flight_across_pin_move_is_rejected() {
         move_pin(&server, &mut client, by_download);
         assert_ne!(
             client.pin(),
-            0,
+            Some(0),
             "by_download={by_download}: the pin must actually have moved"
         );
 
         let answer = server.answer(pending.query()).unwrap();
         let want = UipirError::PreparedQueryStale {
-            issued_at_pin: 0,
+            issued_at_pin: Some(0),
             current_pin: client.pin(),
         };
         assert_eq!(

@@ -66,7 +66,7 @@ fn scenario(move_pin: bool) -> (rrpir_uipir::Server<Frodo>, Tt, Oracle, ChaCha20
 fn server_rewound_answer_reads_correctly_at_every_version() {
     for move_pin in [false, true] {
         let (server, mut tt, oracle, mut rng) = scenario(move_pin);
-        let pin = tt.inner().pin();
+        let pin = tt.inner().pin().unwrap();
         assert_eq!(pin, if move_pin { 2 } else { 0 });
 
         let pending = tt.query(1, &mut rng).unwrap();

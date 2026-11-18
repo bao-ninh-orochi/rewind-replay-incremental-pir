@@ -247,6 +247,14 @@ impl Staleness {
         out
     }
 
+    /// Put back entries a [`Staleness::settle`] removed (the client's
+    /// undo when folding them into the hint fails).
+    pub(crate) fn reinsert(&mut self, deltas: &[CellDelta]) {
+        for d in deltas {
+            self.set(d.record, d.cell, d.delta);
+        }
+    }
+
     /// Current `F[record][cell]`, or `0` if absent.
     fn get(&self, record: u32, cell: u32) -> i32 {
         self.by_class[self.class_of(record)]

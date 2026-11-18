@@ -3,9 +3,12 @@
 //!
 //! # Purpose
 //!
-//! Holds the hint, the public matrix, and the staleness `F` since the
-//! client's pin, and never changes the hint except through an explicit
-//! pin move ([`Client::move_pin_by_patch`]/[`Client::move_pin_by_download`]).
+//! Holds the hint, the public matrix, and the staleness `F`, and keeps the
+//! invariant `hint = A·(D_now − F)` (N1 R1). The hint changes only by a
+//! *settle* ([`Client::settle_cells`] folds chosen cells of `F` into it;
+//! [`Client::move_pin_by_patch`] settles all of them) or a pin move by
+//! download ([`Client::move_pin_by_download`]); no query, transcript or
+//! read touches it.
 //! [`Client::query`] draws a query (fresh or from a precomputed queue);
 //! [`Client::finish`] runs `Rewind` (restricted to `cols(index)`) then
 //! `Recover` then `Replay` — the online phase's client half of Fig. 3 —
@@ -13,11 +16,20 @@
 //!
 //! # Design / architecture
 //!
-//! - **The hint is sacred.** No method except the two pin-move methods
-//!   writes `self.hint`; [`Client::apply_transcript`] only ever touches
-//!   `self.staleness` and `self.version`. This is the one property the
-//!   whole construction exists to provide (§4: "none of them touches the
-//!   hint").
+//! - **The hint is sacred.** No method except the settle and pin-move
+//!   methods writes `self.hint`; [`Client::apply_transcript`] only ever
+//!   touches `self.staleness` and `self.version`. This is the one property
+//!   the whole construction exists to provide (§4: "none of them touches
+//!   the hint"). Every hint write also bumps the [`HintEpoch`].
+//! - **The pin is `Option`.** While only whole-state moves have happened the
+//!   hint describes one version `t̄` and [`Client::pin`] is `Some(t̄)`. A
+//!   settle of a *proper subset* of `F` leaves a hint of
+//!   `D̄ = D_now − F` that is no version of the database: `pin()` is `None`
+//!   until a whole-state move (or a settle that empties `F`) restores one.
+//!   Server-side `Rewind` needs a version the server can reconstruct, so
+//!   the `*_rewound` paths refuse such a client
+//!   ([`UipirError::NoSingleVersionPin`]). Time travel never uses the pin
+//!   value, only `F` and the archive suffix, so it is unaffected.
 //! - **Client-side `Rewind` is always restricted.** [`Client::finish`]/
 //!   [`Client::read_at_pin`] use [`crate::rewind::rewind_restricted`], not
 //!   [`crate::rewind::rewind`]: `Recover` only ever reads `cols(index)`,
@@ -35,6 +47,11 @@
 //!   move the pin to the client's *current* tracked version (`self.version`,
 //!   which staleness has already been folded up to) and clear `F` — the
 //!   new pin describes the database exactly, by construction.
+//!   [`Client::move_pin_by_patch`] is exactly "settle every cell".
+//! - **The lazy form.** [`Client::read_current_lazy`] decodes `D_now[i]`
+//!   directly with the secret-side correction `(sA)·F` ([`rrpir_lwe::recover_lazy`]):
+//!   no `Rewind` and no `Replay`, one multiply-add per stale cell in
+//!   `cols(i)`; it needs a plain (client-rewound) answer.
 //!
 //! # Complexity
 //!
@@ -42,15 +59,16 @@
 //! `Θ(ρn)`. `finish`/`read_at_pin`: `Θ(|supp F ∩ cols(index)|)` multiply-adds
 //! plus a scan of every record of `F` (Rewind — see [`mod@crate::rewind`]'s
 //! module docs) `+ Θ(nw)` (Recover) `+ Θ(w)` (Replay). `apply_transcript`:
-//! `O(|trans|)`. `move_pin_by_patch`: `Θ(n·|supp F|)` plus `O(1)` per
-//! queued prepared pair per changed cell (§4.5/§8.2).
+//! `O(|trans|)`. `settle_cells`/`move_pin_by_patch`: `Θ(n)` per settled
+//! cell plus `O(1)` per queued prepared pair per settled cell (§4.5/§8.2).
+//! `read_current_lazy`: `Θ(n·w)` + `Θ(|supp F ∩ cols(index)|)`.
 //!
 //! # Related files
 //!
 //! - [`crate::server`] — the matching server, `Server<S>`, `ServerAnswer`.
 //! - [`crate::rewind::rewind`], [`crate::replay::replay`] — the two math primitives this
 //!   module composes.
-//! - [`crate::staleness`] — `F`, reset only by a pin move.
+//! - [`crate::staleness`] — `F`, shrunk only by a settle or a pin move.
 //! - [`crate::policy`] — reads [`Client::public_staleness`] to decide
 //!   when to call a pin-move method.
 
@@ -59,14 +77,14 @@ use crate::policy::PublicStaleness;
 use crate::replay::replay;
 use crate::rewind::rewind_restricted;
 use crate::server::{GrowthEvent, ServerAnswer, SetupPublic};
-use crate::staleness::Staleness;
+use crate::staleness::{CellId, Staleness};
 use crate::transcript::{Transcript, bounds_of};
 use rand::CryptoRng;
 use rrpir_lwe::{
-    Answer, Hint, LweScheme, PreparedQuery, PreparedState, PublicMatrix, PublicParams, Query,
-    QueryState, Seed, expand_public_matrix, expand_public_matrix_parallel, patch_hint,
-    prepare as lwe_prepare, query as lwe_query, query_prepared, recover, recover_prepared,
-    repair_prepared,
+    Answer, CellDelta, Hint, LweScheme, PreparedQuery, PreparedState, PublicMatrix, PublicParams,
+    Query, QueryState, Seed, expand_public_matrix, expand_public_matrix_parallel, patch_hint,
+    prepare as lwe_prepare, query as lwe_query, query_prepared, recover, recover_lazy,
+    recover_prepared, recover_prepared_lazy, repair_prepared,
 };
 use std::collections::VecDeque;
 
@@ -88,8 +106,9 @@ enum PendingSecret {
 /// wrong record silently.
 ///
 /// The `generation` increases by one on every event that rewrites the
-/// hint: [`Client::move_pin_by_patch`], [`Client::move_pin_by_download`]
-/// and [`Client::replace`]. Row growth ([`Client::grow_rows`]) leaves the
+/// hint: [`Client::settle_cells`] (when it settles anything),
+/// [`Client::move_pin_by_patch`], [`Client::move_pin_by_download`] and
+/// [`Client::replace`]. Row growth ([`Client::grow_rows`]) leaves the
 /// hint unchanged and so leaves the epoch unchanged too. The `seed` tells
 /// two *different* deployments apart even when their generations
 /// coincide (e.g. two freshly built clients, both at generation `0`).
@@ -98,9 +117,9 @@ enum PendingSecret {
 ///
 /// - a **`Fresh`** query's secret `s` depends only on the matrix `A`
 ///   (hence the seed) -- its `Recover` reads the client's *current*
-///   hint, which after a pin move is still `A·D` for the version the
-///   answer is at -- so it survives every same-seed hint change and is
-///   rejected only when the seed differs;
+///   hint, which after a pin move or a settle is still `A·(D_now − F)`
+///   for the answer's version -- so it survives every same-seed hint
+///   change and is rejected only when the seed differs;
 /// - a **`Prepared`** query caches `c = s·H` for the hint it was drawn
 ///   against, so it needs the *whole* epoch to match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,10 +164,11 @@ impl HintEpoch {
 /// revealing it defeats the point of a PIR query) is exposed only via
 /// [`Pending::index`] for the crate's own [`Client`] methods to consult.
 ///
-/// `pin` is the client's pin *at the moment this `Pending` was issued*.
+/// `pin` is the client's pin *at the moment this `Pending` was issued*
+/// (`None` if its hint then described no single version).
 /// A precomputed (`Prepared`) pair caches decode material tied to the
-/// hint that was current then (`c = s·H`); if the client moves its pin
-/// before this `Pending` is finished, that cached material no longer
+/// hint that was current then (`c = s·H`); if the client moves its pin or
+/// settles cells before this `Pending` is finished, that cached material no longer
 /// matches `self.hint`, and finishing against the new pin would silently
 /// decode garbage (a leftover `s·A·F_old` term, the same shape of
 /// corruption Remark 4.2 warns about) rather than erroring. A `Fresh`
@@ -165,7 +185,7 @@ pub struct Pending {
     query: Query,
     secret: PendingSecret,
     index: u32,
-    pin: u32,
+    pin: Option<u32>,
     epoch: HintEpoch,
 }
 
@@ -186,7 +206,12 @@ pub struct Client<S> {
     params: PublicParams<S>,
     matrix: PublicMatrix,
     hint: Hint,
-    pin: u32,
+    /// `Some(t̄)` iff the hint is `A·D_t̄` for one version (see the module docs).
+    pin: Option<u32>,
+    /// The version of the last whole-state hint event (construction, pin
+    /// move, settle-all): what `batches_since_pin` counts from. Public data,
+    /// unaffected by a partial settle.
+    anchor: u32,
     version: u32,
     staleness: Staleness,
     prepared: VecDeque<PreparedQuery>,
@@ -216,9 +241,10 @@ impl<S: LweScheme> Client<S> {
             params: public.params.clone(),
             matrix,
             hint: public.hint.clone(),
-            pin,
+            pin: Some(pin),
+            anchor: pin,
             version: pin,
-            staleness: Staleness::new(),
+            staleness: Staleness::with_residue_classes(public.params.layout().records_per_row()),
             prepared: VecDeque::new(),
             epoch: HintEpoch::new(public.params.seed()),
         }
@@ -314,15 +340,16 @@ impl<S: LweScheme> Client<S> {
     /// hint or deployment (see [`HintEpoch`] for what each kind of secret
     /// needs):
     ///
-    /// - a precomputed pair issued before a pin move gets the more
-    ///   specific [`UipirError::PreparedQueryStale`];
+    /// - a precomputed pair issued under a different pin (a pin move, or a
+    ///   settle that left no single-version pin) gets the more specific
+    ///   [`UipirError::PreparedQueryStale`];
     /// - any other mismatch -- a different deployment (seed), or a
     ///   precomputed pair whose hint generation changed -- is
     ///   [`UipirError::HintEpochChanged`].
     ///
-    /// A `Fresh` `Pending` is *not* rejected by a same-seed pin move: its
-    /// `Recover` reads the current hint, which still describes the
-    /// version the answer is at.
+    /// A `Fresh` `Pending` is *not* rejected by a same-seed pin move or
+    /// settle: its `Recover` reads the current hint, which still describes
+    /// `D_now − F` for the version the answer is at.
     fn check_pending(&self, p: &Pending) -> Result<(), UipirError> {
         let prepared = matches!(p.secret, PendingSecret::Prepared(_));
         if prepared && p.pin != self.pin {
@@ -381,7 +408,14 @@ impl<S: LweScheme> Client<S> {
     /// rewinds (`server_rewound == false`), the client's own pin when the
     /// server already did.
     fn check_placement(&self, a: &ServerAnswer, server_rewound: bool) -> Result<(), UipirError> {
-        let expected = server_rewound.then_some(self.pin);
+        let expected = if server_rewound {
+            // The server rewinds to a version; a client that settled cells
+            // individually has none to name (and the server cannot know
+            // its `F`), so it can never decode such an answer.
+            Some(self.pin.ok_or(UipirError::NoSingleVersionPin)?)
+        } else {
+            None
+        };
         if a.rewound_to != expected {
             return Err(UipirError::RewindPlacementMismatch {
                 expected,
@@ -482,6 +516,59 @@ impl<S: LweScheme> Client<S> {
         ))
     }
 
+    /// The lazy, secret-side form of the whole online decode (audit E1):
+    /// `D_now[i]` straight from a plain answer, with `(sA)·F` subtracted
+    /// during `Recover` instead of `Rewind` before it, and no `Replay`.
+    /// Equals [`Client::finish`] (tested bit-exactly); costs one
+    /// multiply-add per stale cell in `cols(index)`, the same count
+    /// [`crate::rewind::rewind_restricted`] pays. Never settles and never
+    /// touches `F`, the hint or any counter.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::read_at_pin`] (the answer must be one the client would
+    /// rewind: `rewound_to == None`), plus [`UipirError::Lwe`] if `p`'s
+    /// secret `sA` no longer matches the layout (a row growth since the
+    /// query).
+    pub fn read_current_lazy(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
+        Ok(self.read_current_lazy_counted(p, a)?.0)
+    }
+
+    /// [`Client::read_current_lazy`] that also returns the number of
+    /// multiply-adds spent on the correction.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::read_current_lazy`].
+    pub fn read_current_lazy_counted(
+        &self,
+        p: &Pending,
+        a: &ServerAnswer,
+    ) -> Result<(Vec<u32>, usize), UipirError> {
+        self.check_pending(p)?;
+        self.check_answer(a)?;
+        self.check_placement(a, false)?;
+        let ell = self.params.layout().records_per_row();
+        let stale = self
+            .staleness
+            .records_with_residue(ell, p.index % ell)
+            .flat_map(|(record, cells)| {
+                cells.iter().map(move |&(cell, delta)| CellDelta {
+                    record,
+                    cell,
+                    delta,
+                })
+            });
+        Ok(match &p.secret {
+            PendingSecret::Fresh(st) => {
+                recover_lazy(&self.params, &self.hint, st, &a.answer, stale)?
+            }
+            PendingSecret::Prepared(st) => {
+                recover_prepared_lazy(&self.params, st, &a.answer, stale)?
+            }
+        })
+    }
+
     /// Queue `count` precomputed query slots (FrodoPIR Fig. 1
     /// amortisation, [`rrpir_lwe::prepare`]). Consumed FIFO by
     /// [`Client::query`].
@@ -496,10 +583,76 @@ impl<S: LweScheme> Client<S> {
         }
     }
 
+    /// Fold `deltas` into the hint and every queued prepared pair, and
+    /// return the multiply-adds spent: `n` per delta for the patch plus one
+    /// `O(1)` repair per (queued pair, delta). Touches neither `F`, the pin
+    /// nor the epoch: the callers do, once this has succeeded.
+    fn fold_into_hint(&mut self, deltas: &[CellDelta]) -> Result<usize, UipirError> {
+        patch_hint(&self.params, &self.matrix, &mut self.hint, deltas)?;
+        for pending in self.prepared.iter_mut() {
+            repair_prepared(&self.params, pending, deltas);
+        }
+        let n = self.params.config().lwe_dim() as usize;
+        let repairs = self.prepared.len().saturating_mul(deltas.len());
+        Ok(n.saturating_mul(deltas.len()).saturating_add(repairs))
+    }
+
+    /// Settle `cells`: fold their current `F` entries into the hint
+    /// (`H[:,x] ← H[:,x] + F[r,x]·A[:,r]`, [`rrpir_lwe::patch_hint`], one
+    /// batched call) and remove them from `F`, so the invariant `hint =
+    /// A·(D_now − F)` keeps holding (N1 R1). Every queued prepared pair is
+    /// repaired ([`rrpir_lwe::repair_prepared`]). Sends no message.
+    ///
+    /// Cells that are not stale (never changed, already settled, repeated)
+    /// are ignored. If any cell was settled the [`HintEpoch`] generation is
+    /// bumped, so every in-flight *prepared* [`Pending`] is rejected
+    /// ([`UipirError::PreparedQueryStale`]/[`UipirError::HintEpochChanged`])
+    /// while *fresh* ones stay valid (their `Recover` reads the live hint),
+    /// exactly as for a pin move. A settle that leaves `F` nonempty leaves
+    /// the client with no single-version pin ([`Client::pin`] is `None`);
+    /// one that empties `F` makes the hint `A·D_now`, pinned at the current
+    /// version. The numeric pin of the other layers is never needed:
+    /// time-travel reads use `F` and the archive suffix only.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a [`rrpir_lwe::patch_hint`] error — unreachable in
+    /// practice, since every entry in `F` was already bounds-checked against
+    /// this same layout when it was accumulated; `F` is restored if it
+    /// happens.
+    ///
+    /// # Returns
+    ///
+    /// The multiply-adds spent: `n` per settled cell plus one repair per
+    /// (queued prepared pair, settled cell).
+    pub fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, UipirError> {
+        let deltas = self.staleness.settle(cells);
+        if deltas.is_empty() {
+            return Ok(0);
+        }
+        let spent = match self.fold_into_hint(&deltas) {
+            Ok(spent) => spent,
+            Err(e) => {
+                self.staleness.reinsert(&deltas);
+                return Err(e);
+            }
+        };
+        self.epoch = self.epoch.bumped();
+        if self.staleness.is_empty() {
+            self.pin = Some(self.version);
+            self.anchor = self.version;
+        } else {
+            self.pin = None;
+        }
+        Ok(spent)
+    }
+
     /// Move the pin to the current version by patching the hint locally
-    /// (§8.2): `H ← H + A·F` ([`rrpir_lwe::patch_hint`], Eq. 2), repair
-    /// every queued prepared pair ([`rrpir_lwe::repair_prepared`]), then
-    /// `F ← ∅`, `t̄ ← version`. Sends no message. The result equals
+    /// (§8.2): settle *every* cell of `F` ([`Client::settle_cells`] on all of
+    /// it, `H ← H + A·F`, [`rrpir_lwe::patch_hint`], Eq. 2), repair every
+    /// queued prepared pair ([`rrpir_lwe::repair_prepared`]), then
+    /// `F ← ∅`, `t̄ ← version`. Always bumps the epoch, even with `F = ∅`.
+    /// Sends no message. The result equals
     /// [`rrpir_lwe::compute_hint`] on the current database with the same
     /// seed, bit for bit (tested by `pin_moves.rs`).
     ///
@@ -516,17 +669,12 @@ impl<S: LweScheme> Client<S> {
     /// cell)` pair.
     pub fn move_pin_by_patch(&mut self) -> Result<usize, UipirError> {
         let deltas = self.staleness.to_cell_deltas();
-        let support = deltas.len();
-        patch_hint(&self.params, &self.matrix, &mut self.hint, &deltas)?;
-        for pending in self.prepared.iter_mut() {
-            repair_prepared(&self.params, pending, &deltas);
-        }
-        let repairs = self.prepared.len() * deltas.len();
+        let spent = self.fold_into_hint(&deltas)?;
         self.staleness.clear();
-        self.pin = self.version;
+        self.pin = Some(self.version);
+        self.anchor = self.version;
         self.epoch = self.epoch.bumped();
-        let n = self.params.config().lwe_dim() as usize;
-        Ok(n * support + repairs)
+        Ok(spent)
     }
 
     /// Move the pin to `version` by adopting a freshly downloaded hint
@@ -550,7 +698,8 @@ impl<S: LweScheme> Client<S> {
             });
         }
         self.hint = hint;
-        self.pin = version;
+        self.pin = Some(version);
+        self.anchor = version;
         self.epoch = self.epoch.bumped();
         self.staleness.clear();
         self.prepared.clear();
@@ -586,8 +735,12 @@ impl<S: LweScheme> Client<S> {
         Ok(())
     }
 
-    /// The current pin `t̄` — the version the client's hint describes.
-    pub fn pin(&self) -> u32 {
+    /// The current pin `t̄` — the version the client's hint describes —
+    /// or `None` if it describes no single version because cells were
+    /// settled individually ([`Client::settle_cells`]) and some are still
+    /// stale. Restored by [`Client::move_pin_by_patch`],
+    /// [`Client::move_pin_by_download`], or a settle that empties `F`.
+    pub fn pin(&self) -> Option<u32> {
         self.pin
     }
 
@@ -603,19 +756,22 @@ impl<S: LweScheme> Client<S> {
     }
 
     /// The public view of staleness a [`crate::policy::PinPolicy`] is
-    /// allowed to see: `|supp F|`, `n`, and batches since the pin — never
-    /// a per-record count, which would leak which record a query
-    /// touched.
+    /// allowed to see: `|supp F|`, `n`, and batches since the last
+    /// whole-state hint event (construction, pin move, or a settle that
+    /// emptied `F`) — never a per-record count, which would leak which
+    /// record a query touched, nor anything about which cells a rule
+    /// settled.
     pub fn public_staleness(&self) -> PublicStaleness {
         PublicStaleness {
             support: self.staleness.support(),
             lwe_dim: self.params.config().lwe_dim(),
-            batches_since_pin: self.version - self.pin,
+            batches_since_pin: self.version.saturating_sub(self.anchor),
         }
     }
 
     /// The identity of the hint this client currently holds; changes on
-    /// every pin move and every [`Client::replace`], never otherwise.
+    /// every hint write (a settle that settled something, a pin move) and
+    /// every [`Client::replace`], never otherwise.
     pub fn hint_epoch(&self) -> HintEpoch {
         self.epoch
     }
@@ -625,7 +781,8 @@ impl<S: LweScheme> Client<S> {
         &self.params
     }
 
-    /// The client's current hint (changes only via a pin move).
+    /// The client's current hint, `A·(D_now − F)` (changes only via a settle
+    /// or a pin move).
     pub fn hint(&self) -> &Hint {
         &self.hint
     }
@@ -657,7 +814,7 @@ mod tests {
     fn new_client_starts_at_pin_with_empty_staleness() {
         let (_server, public) = deploy();
         let client = Client::<Frodo>::new(&public, 0);
-        assert_eq!(client.pin(), 0);
+        assert_eq!(client.pin(), Some(0));
         assert_eq!(client.version(), 0);
         assert!(client.staleness().is_empty());
         assert_eq!(client.prepared_len(), 0);

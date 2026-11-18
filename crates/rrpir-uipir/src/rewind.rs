@@ -314,6 +314,45 @@ mod tests {
         assert_ne!(restricted[3], full[3], "full rewind does touch col 3");
     }
 
+    /// Indexing `F` by residue class changes only how fast the restricted
+    /// Rewind finds its entries: answers and counts are identical to a
+    /// single-class `F` (which scans and filters), for every index.
+    #[test]
+    fn restricted_is_bit_identical_with_and_without_residue_classes() {
+        let layout = Layout::new(12, 3, 3).unwrap(); // ell=3, w=3, rows=4, cols=9
+        let b = TranscriptBounds {
+            num_records: 12,
+            record_cells: 3,
+            plaintext_bits: 8,
+        };
+        let entries: Vec<CellDelta> = (0..12u32)
+            .flat_map(|r| {
+                (0..3u32)
+                    .filter(move |c| (r + c) % 2 == 0)
+                    .map(move |c| CellDelta {
+                        record: r,
+                        cell: c,
+                        delta: (r * 5 + c) as i32 - 20,
+                    })
+            })
+            .filter(|d| d.delta != 0)
+            .collect();
+        let t = Transcript::from_parts(1, entries);
+        let mut flat = Staleness::new();
+        let mut classed = Staleness::with_residue_classes(3);
+        flat.apply(&t, &b).unwrap();
+        classed.apply(&t, &b).unwrap();
+        let qu = [3u32, 1_000_003, 77, 9_999];
+        for index in 0..12 {
+            let mut a = [11u32, 22, 33, 44, 55, 66, 77, 88, 99];
+            let mut c = a;
+            let ops_flat = rewind_restricted(&layout, &qu, &flat, &mut a, index).unwrap();
+            let ops_classed = rewind_restricted(&layout, &qu, &classed, &mut c, index).unwrap();
+            assert_eq!((ops_flat, a), (ops_classed, c), "index {index}");
+            assert!(ops_flat > 0);
+        }
+    }
+
     #[test]
     fn rewind_rejects_wrong_query_length() {
         let layout = Layout::new(4, 3, 1).unwrap();

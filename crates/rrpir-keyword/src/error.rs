@@ -99,6 +99,14 @@ pub enum KeywordError {
         /// The client's epoch now.
         current_epoch: u32,
     },
+    /// [`crate::KeywordClient::settle_cells`] (or `segment_staleness`) named
+    /// a segment this deployment does not have.
+    SegmentOutOfRange {
+        /// The segment that was named.
+        segment: usize,
+        /// This deployment's arity `d` (valid segments are `0..d`).
+        arity: usize,
+    },
     /// A [`crate::KeywordQuery`]/[`crate::KeywordAnswer`]/
     /// [`crate::KeywordItem::Block`]'s per-segment vector length does not
     /// match this deployment's arity `d`.
@@ -201,6 +209,10 @@ impl fmt::Display for KeywordError {
             } => write!(
                 f,
                 "query issued at rebuild epoch {issued_epoch} is stale: client is at epoch {current_epoch}"
+            ),
+            Self::SegmentOutOfRange { segment, arity } => write!(
+                f,
+                "segment {segment} does not exist: this deployment has {arity} segments"
             ),
             Self::ArityMismatch { expected, got } => write!(
                 f,

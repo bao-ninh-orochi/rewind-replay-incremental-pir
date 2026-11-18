@@ -57,7 +57,11 @@ fn segments_share_version_and_pin() {
     let (mut server, public, _oracle) =
         deploy::<Segmented2aryScheme, Frodo, _>(config, Vec::new(), &mut rng);
     let mut client = KeywordClient::<Frodo>::new(&public);
-    assert_eq!(client.pin(), 0, "every segment starts pinned at version 0");
+    assert_eq!(
+        client.pin(),
+        Some(0),
+        "every segment starts pinned at version 0"
+    );
 
     let value_len = server.cuckoo_params().value_size_in_bytes();
     // A mix of ops that (almost certainly) touch only one segment each
@@ -106,6 +110,6 @@ fn segments_share_version_and_pin() {
         assert_eq!(client.version(), server.version());
         // No pin-moving operation is exposed at the keyword layer, so the
         // pin stays put at 0 for every segment through every block.
-        assert_eq!(client.pin(), 0);
+        assert_eq!(client.pin(), Some(0));
     }
 }

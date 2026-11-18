@@ -45,7 +45,7 @@
 
 use crate::error::UipirError;
 use crate::server::{GrowthEvent, ServerAnswer};
-use crate::staleness::Staleness;
+use crate::staleness::{CellId, Staleness};
 use crate::transcript::Transcript;
 use rand::CryptoRng;
 use rrpir_lwe::Hint;
@@ -62,9 +62,13 @@ pub trait IndexReader {
 
     /// The current tracked version.
     fn version(&self) -> u32;
-    /// The current pin `t̄`.
-    fn pin(&self) -> u32;
-    /// The live staleness `F` since the pin.
+    /// The current pin `t̄`, or `None` if the hint describes no single
+    /// version (cells were settled individually; see
+    /// [`crate::Client::pin`]). Time travel never needs it: as-of reads use
+    /// only [`IndexReader::staleness`] and the archive suffix.
+    fn pin(&self) -> Option<u32>;
+    /// The live staleness `F`: what separates the pinned database `D̄` the
+    /// hint describes from the current one (`D_now − D̄`).
     fn staleness(&self) -> &Staleness;
     /// `log2(p)`.
     fn plaintext_bits(&self) -> u32;
@@ -96,7 +100,8 @@ pub trait IndexReader {
     /// `(index, D_{t̄}[i])`, so a time-travel client can run its bounded
     /// `Replay` from either placement. Implementations must reject an
     /// answer whose [`ServerAnswer::rewound_to`] is not `Some(self.pin())`
-    /// ([`UipirError::RewindPlacementMismatch`]), and
+    /// ([`UipirError::RewindPlacementMismatch`]) and any call at all while
+    /// `self.pin()` is `None` ([`UipirError::NoSingleVersionPin`]), and
     /// [`IndexReader::read_at_pin`] must reject one that is `Some`.
     fn read_at_pin_rewound(
         &self,
@@ -116,7 +121,9 @@ pub trait IndexReader {
 ///
 /// **Contract for implementors:** none of these methods may change
 /// [`IndexReader::version`]. A pin move changes [`IndexReader::pin`] and
-/// [`IndexReader::staleness`] (back to empty); a layout event changes the
+/// [`IndexReader::staleness`] (back to empty); a settle shrinks
+/// [`IndexReader::staleness`] (and may leave no single-version pin); a
+/// layout event changes the
 /// layout (and, for a resize, the hint and pin); a query changes nothing
 /// but a precomputed-query queue. The wrapper relies on this to keep its
 /// own state in step with the client.
@@ -141,6 +148,12 @@ pub trait IndexClient: IndexReader {
     /// returns the multiply-adds spent (see
     /// [`crate::Client::move_pin_by_patch`]).
     fn move_pin_by_patch(&mut self) -> Result<usize, UipirError>;
+
+    /// Settle the named stale cells into the hint (see
+    /// [`crate::Client::settle_cells`]); returns the multiply-adds spent.
+    /// Leaves [`IndexReader::version`] unchanged and keeps the client
+    /// decoding exactly: as-of reads depend only on `F` and the archive.
+    fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, UipirError>;
 
     /// Move the pin to `version` by adopting a downloaded hint (see
     /// [`crate::Client::move_pin_by_download`]).
@@ -169,6 +182,10 @@ impl<S: rrpir_lwe::LweScheme> IndexClient for crate::client::Client<S> {
         crate::client::Client::move_pin_by_patch(self)
     }
 
+    fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, UipirError> {
+        crate::client::Client::settle_cells(self, cells)
+    }
+
     fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
         crate::client::Client::move_pin_by_download(self, hint, version)
     }
@@ -186,7 +203,7 @@ impl<S: rrpir_lwe::LweScheme> IndexReader for crate::client::Client<S> {
         crate::client::Client::version(self)
     }
 
-    fn pin(&self) -> u32 {
+    fn pin(&self) -> Option<u32> {
         crate::client::Client::pin(self)
     }
 
@@ -262,7 +279,7 @@ mod tests {
         IndexReader::apply_transcript(&mut client, &trans).unwrap();
 
         assert_eq!(IndexReader::version(&client), 1);
-        assert_eq!(IndexReader::pin(&client), 0);
+        assert_eq!(IndexReader::pin(&client), Some(0));
         assert_eq!(IndexReader::plaintext_bits(&client), 8);
         assert_eq!(IndexReader::record_cells(&client), 2);
         assert_eq!(IndexReader::num_records(&client), 4);
