@@ -1023,6 +1023,45 @@ fn section_t6(source: &dyn CsvSource) -> Section {
     }
 }
 
+const T7_OPS_COLUMNS: &[(&str, &str)] = &[
+    ("config", "config"),
+    ("trace", "trace"),
+    ("lwe_dim", "n"),
+    ("records_per_row", "ℓ"),
+    ("k_cells", "k"),
+    ("q_per_day", "Q/day"),
+    ("policy", "policy"),
+    ("theta", "θ"),
+    ("maintain_per_day", "F entries/day"),
+    ("rewind_per_day", "rewind cells/day"),
+    ("settled_per_day", "settled cells/day"),
+    ("madds_per_day", "madds/day"),
+    ("ns_per_day", "ns/day"),
+    ("peak_support", "peak |supp F|"),
+    ("ratio_cell_opt", "ratio / per-cell OPT"),
+    ("ratio_whole_opt", "ratio / whole-state OPT"),
+    ("ratio_cell_opt_ns", "ratio / per-cell OPT (time)"),
+];
+
+fn section_t7(source: &dyn CsvSource) -> Section {
+    const TITLE: &str = "Real-trace workload (§9)";
+    match load(source, "t7_trace") {
+        Ok(Some(t)) => table_section(
+            "T7",
+            TITLE,
+            "Ops mode (exact counts, no LWE): one account is one record, a balance change \
+             rewrites its `k` cells (counts are per-account counters times `k`). Per-cell rows \
+             use the cancel-free model, whole-state rows net semantics; `-` = not computed \
+             (the whole-state optimum is `O(T^2)`). See `docs/t7-trace.md`.",
+            "t7",
+            T7_OPS_COLUMNS,
+            &t,
+        ),
+        Ok(None) => not_run("T7", TITLE, "t7_trace", "scripts/t7-trace.sh"),
+        Err(e) => parse_error("T7", TITLE, "t7_trace", &e),
+    }
+}
+
 // ---------------------------------------------------------------------
 // Top-level report
 // ---------------------------------------------------------------------
@@ -1064,6 +1103,7 @@ pub fn build_report(source: &dyn CsvSource, meta: &RunMeta) -> Report {
         section_t4(source),
         section_t5(source),
         section_t6(source),
+        section_t7(source),
     ] {
         markdown.push_str(&section.markdown);
         latex.push_str(&section.latex);
@@ -1395,6 +1435,20 @@ mod tests {
             section.markdown
         );
         assert!(section.markdown.contains("ratio / per-cell OPT"));
+    }
+
+    #[test]
+    fn t7_ops_section_renders_and_reports_not_run() {
+        assert!(section_t7(&MemorySource(&[])).markdown.contains("not run"));
+        let header: Vec<&str> = T7_OPS_COLUMNS.iter().map(|(n, _)| *n).collect();
+        let row: Vec<String> = (0..header.len()).map(|i| format!("v{i}")).collect();
+        let csv = format!("{}\n{}\n", header.join(","), row.join(","));
+        let s = section_t7(&MemorySource(&[("t7_trace", &csv)]));
+        assert!(s.markdown.contains("Q/day") && s.markdown.contains("v5"));
+        assert!(!s.markdown.contains("error reading"));
+        // A short row is an inline error, not a panic.
+        let bad = section_t7(&MemorySource(&[("t7_trace", "a,b\n1\n")]));
+        assert!(bad.markdown.contains("error reading"));
     }
 
     #[test]

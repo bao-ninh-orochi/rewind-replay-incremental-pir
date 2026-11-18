@@ -9,7 +9,9 @@ Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 `dev-simple`), `cli` (`CommonArgs` + the not-yet-implemented-bench stub
 body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
 `eth_trace` (`parse_trace_comparisons`, the CANS-deployment comparison
-columns of the T6 mainnet trace), `measure`
+columns of the T6 mainnet trace), `ethdiff` (T7's `ETHDIFF1` balance-change trace: a
+validating loader (a trace file is caller input: typed `BenchError::TraceFormat`),
+the dev generator, the query schedule and the event list the simulators read), `measure`
 (`measure`/`measure_batched`/`measure_sequential`/`Stats`, and `CacheEvictor`,
 the untimed cache-eviction pass `f1_epoch` runs before each timed `finish`),
 `report` (`build_report`, `Table`/`Row`/`CsvSource` — the CSV-to-report

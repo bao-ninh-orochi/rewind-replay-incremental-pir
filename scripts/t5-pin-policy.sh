@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Run the pin-policy comparison against the offline optimum (paper Sec.
-# 8.2, ID T5): the four real pin-moving policies over five named traces,
-# for n in {1275, 1566} (a pure combinatorial simulation, no LWE math).
+# 8.2, ID T5): eager, deferred, never, the whole-state break-even rule and
+# the per-cell rule BE(theta) over six named traces, with the ratio to the
+# whole-state and the per-cell offline optimum, for n in {1275, 1566} (a pure
+# combinatorial simulation, no LWE math). The config also fixes the layout's
+# ell (records per row): a query rents only the stale cells of its residue
+# class when ell > 1 (--touch restricted, default; --touch full for the old
+# model). Extra flags: --theta, --price-rewind-ns/--price-settle-ns (time
+# totals), --q-max.
 #
 # Default: frodo-16 (n=1566) and simple-18 (n=1275) -- only each config's
 # resolved LWE dimension matters to this bench, so any config name sharing

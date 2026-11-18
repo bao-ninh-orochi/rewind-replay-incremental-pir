@@ -40,7 +40,7 @@ is_known_config() {
 # measurement code yet still runs: it prints "<bench>: not implemented yet"
 # and exits 0 (rrpir_bench::cli::run_stub).
 ALL_BENCHES=(t1_lwe_ops t1_staleness_ops f1_epoch f2_staleness_curve
-             t3_timetravel t4_incremental t5_pin_policy t6_eth)
+             t3_timetravel t4_incremental t5_pin_policy t6_eth t7_trace)
 
 is_known_bench() {
     local x=$1 e

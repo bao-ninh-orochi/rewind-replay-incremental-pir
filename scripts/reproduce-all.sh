@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One-command reproduction: run every paper-number ID's own script
 # (n0-constants.sh, t1-costs.sh, f1-epoch.sh, f2-staleness.sh,
-# t3-timetravel.sh, t4-incremental.sh, t5-pin-policy.sh, t6-eth.sh) at its
+# t3-timetravel.sh, t4-incremental.sh, t5-pin-policy.sh, t6-eth.sh,
+# t7-trace.sh) at its
 # own default config matrix -- the paper scale -- then report.sh, writing
 # every CSV under results/ and the Markdown/LaTeX report under
 # results/report/. Before each step, prints that step's expected
@@ -30,7 +31,7 @@
 # report (only) is deferred to the log file rather than echoed live; the
 # command's own stdout/stderr otherwise stream through exactly as before.
 #
-# --dev runs the same nine steps at dev scale (both dev-frodo and
+# --dev runs the same ten steps at dev scale (both dev-frodo and
 # dev-simple for every scale-dependent step, mirroring smoke.sh's own
 # sweep) -- minutes, not hours; a fast end-to-end check of the whole
 # pipeline, not a source of paper numbers.
@@ -43,9 +44,12 @@
 # wrote. Starting a clean paper-scale run over: clear $RRPIR_RESULTS_DIR
 # (default results/) first.
 #
-# --skip <ids> (comma-separated step ids: n0,t1,f1,f2,t3,t4,t5,t6,report)
+# --skip <ids> (comma-separated step ids: n0,t1,f1,f2,t3,t4,t5,t6,t7,report)
 # leaves those steps out, e.g. --skip t6 when the eth_getBalance
-# application is measured elsewhere.
+# application is measured elsewhere. The T7 step needs the real trace: set
+# RRPIR_ETH_TRACE to an ETHDIFF1 file (docs/t7-trace.md); without it the step
+# runs on the small generated dev trace and warns that its rows are not the
+# real workload (use --skip t7 to leave it out).
 #
 # Usage:
 #   ./scripts/reproduce-all.sh [--dev] [--skip <ids>]
@@ -100,13 +104,14 @@ step_eta() {
     fi
     case "$id" in
         n0)     echo "well under a second" ;;
-        t1)     echo "up to a few hours across all 6 paper configs (simple-20's Setup alone is on the order of 10^12 multiply-adds)" ;;
-        f1)     echo "tens of minutes per config (two workloads, Q up to 4n; queries/answers precomputed once per (workload, Q))" ;;
-        f2)     echo "tens of seconds to a few minutes across all 4 configs" ;;
-        t3)     echo "a few minutes (windows up to W=4096)" ;;
-        t4)     echo "minutes (the resize run's final rebuild is the most expensive part)" ;;
-        t5)     echo "seconds" ;;
+        t1)     echo "about 15 minutes across all 6 paper configs on a 16-vCPU cloud VM (13 min measured on the previous recorded run; simple-20's Setup alone is on the order of 10^12 multiply-adds; the lazy-form columns add a little)" ;;
+        f1)     echo "about an hour for two configs (52 min measured before the extra strategies and the zipf workload; expect roughly 1.5-2x that now)" ;;
+        f2)     echo "a few minutes across all 4 configs (1 min measured)" ;;
+        t3)     echo "a few minutes (windows up to W=4096; 2 min measured)" ;;
+        t4)     echo "about 5 minutes (4 min measured; the resize run's final rebuild is the most expensive part)" ;;
+        t5)     echo "seconds (pure counting; the whole-state optimum is O(T^2) over about 4n events per trace)" ;;
         t6)     echo "several minutes, dominated by two serial per-segment Setup calls at store-build time" ;;
+        t7)     echo "ops mode only (clock and archive are opt-in, scripts/t7-trace.sh --mode): seconds on the real day trace without the whole-state optimum, about 5 s and 1 GiB per config on the week; the O(T^2) whole-state optimum adds about 2 minutes per price triple and Q on the day" ;;
         report) echo "seconds" ;;
         *)      echo "unknown" ;;
     esac
@@ -246,6 +251,7 @@ run_scaled_step "t3" "T3: time travel" "$SCRIPT_DIR/t3-timetravel.sh"
 run_scaled_step "t4" "T4: incremental index PIR" "$SCRIPT_DIR/t4-incremental.sh"
 run_scaled_step "t5" "T5: pin policy vs. offline optimum" "$SCRIPT_DIR/t5-pin-policy.sh"
 run_scaled_step "t6" "T6: eth_getBalance across history" "$SCRIPT_DIR/t6-eth.sh"
+run_scaled_step "t7" "T7: real-trace workload (ops mode; RRPIR_ETH_TRACE)" "$SCRIPT_DIR/t7-trace.sh"
 run_step "report" "report: CSVs -> results/report/{summary.md,tables.tex}" "$SCRIPT_DIR/report.sh"
 
 ok "reproduce-all ($SCALE scale) complete -- see $LOG_FILE for per-step wall-clock, $RRPIR_RESULTS_DIR/report/summary.md for the tables"
