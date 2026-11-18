@@ -7,9 +7,11 @@ Depends on all five protocol crates plus `segmented-cuckoo`.
 Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 `simple-18`, `simple-20`, `frodo-16-32B`, `simple-20-32B`, `dev-frodo`,
 `dev-simple`), `cli` (`CommonArgs` + the not-yet-implemented-bench stub
-body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
+body), `csv` (`CsvSink`), `env` (`RunMeta`: `git_commit`, `machine`, and `build` from `RRPIR_BUILD_TAG`, the compiler-configuration tag of `scripts/build-variants.sh` — a label only, the code is identical across builds), `error` (`BenchError`),
 `eth_trace` (`parse_trace_comparisons`, the CANS-deployment comparison
-columns of the T6 mainnet trace), `measure`
+columns of the T6 mainnet trace), `ethdiff` (T7's `ETHDIFF1` balance-change trace: a
+validating loader (a trace file is caller input: typed `BenchError::TraceFormat`),
+the dev generator, the query schedule and the event list the simulators read), `measure`
 (`measure`/`measure_batched`/`measure_sequential`/`Stats`, and `CacheEvictor`,
 the untimed cache-eviction pass `f1_epoch` runs before each timed `finish`),
 `report` (`build_report`, `Table`/`Row`/`CsvSource` — the CSV-to-report
@@ -17,9 +19,11 @@ generator), `staleness_build` (exact-count batch
 construction and incremental support growth — `Spread`, `k_cells_batch`,
 `full_record_batch`, `GrowingStaleness`, `log_grid`, and the `hotset` workload's `HotSet`/`hot_k_cells_batch`; used by
 `t1_staleness_ops`/`f1_epoch`/`f2_staleness_curve`), `t5_sim` (the pure
-combinatorial pin-policy simulator and offline-optimum DP — `Trace`, the
-five named trace generators, `simulate_policy`, `opt_dp`; used by
-`t5_pin_policy`), `workload` (seeded records/change sets), `constants`
+combinatorial pin-policy simulator and whole-state offline-optimum DP — `Trace`/`Ev`,
+the named trace generators, `Model` (`n`, `ℓ`, unit `weight`, touch model), `Price`,
+`simulate_policy`, `opt_dp`), `cell_sim` (the per-cell rule `BE(θ)`, the per-cell
+offline optimum, `Rule`/`simulate_rule`), `sim_rows` (the policy-table columns T5 and
+T7's ops mode share; `PriceArgs`); used by `t5_pin_policy`/`t7_trace`), `workload` (seeded records/change sets), `constants`
 (`N0`). One binary group per paper-number ID (`docs/paper-numbers.md`).
 
 Invariants to keep:
@@ -75,7 +79,15 @@ Invariants to keep:
 - `t5_sim::simulate_policy` always drives a real, concretely-typed
   `rrpir_uipir::policy` implementation (`Never`/`BreakEven`/`EveryBatch`/
   `BeforeEachQuery`), never a re-implementation of the rule — a ratio T5
-  reports is a claim about the shipped code. `t5_sim::opt_dp`'s inner loop
+  reports is a claim about the shipped code. The per-cell rule has no
+  policy trait (it lives in `Client::finish_counted`), so `cell_sim`
+  restates it; `cell_sim`'s `simulator_agrees_with_the_real_client` test
+  runs the real client and the simulator on one event stream and demands
+  identical rent and settled-cell counts — keep it passing when either side
+  changes. Whole-state code uses net semantics (a change back to the pinned
+  value leaves `F`), per-cell code the cancel-free model of N1 R2; the
+  `semantics` column says which. Costs are in cells times `Model::weight`
+  (T7 aggregates the `k` cells of an account into one unit). `t5_sim::opt_dp`'s inner loop
   uses a generation-tagged `Vec`, not a `HashMap`/`HashSet`, purely for
   performance at paper-scale trace lengths (`T` in the tens of thousands);
   keep any future change to that function's asymptotics in mind before

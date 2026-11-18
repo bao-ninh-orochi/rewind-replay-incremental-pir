@@ -246,7 +246,7 @@ struct Cli {
 const COMMON_HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup",
+    "git_commit", "machine", "build", "reps", "warmup",
 ];
 
 #[rustfmt::skip]
@@ -323,6 +323,7 @@ fn common_prefix<S: LweScheme>(
         common.seed.to_string(),
         meta.git_commit.clone(),
         meta.machine.clone(),
+        meta.build.clone(),
         common.reps.to_string(),
         common.warmup.to_string(),
     ]

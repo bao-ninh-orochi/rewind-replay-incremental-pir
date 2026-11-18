@@ -132,7 +132,7 @@ fn resize_start_capacity(name: &str) -> u32 {
 const HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup", "tau", "row_kind",
+    "git_commit", "machine", "build", "reps", "warmup", "tau", "row_kind",
     // op-kind:
     "op_kind", "entries_per_op", "fill_live", "fill_capacity",
     "server_apply_median_ns", "server_apply_mean_ns", "server_apply_min_ns",
@@ -293,6 +293,7 @@ fn run<S: LweScheme>(
             common.seed.to_string(),
             meta.git_commit.clone(),
             meta.machine.clone(),
+            meta.build.clone(),
             reps_used.to_string(),
             warmup_used.to_string(),
             tau_used.to_string(),

@@ -38,6 +38,10 @@ pub enum BenchError {
     /// header row, is missing a needed column, or holds a non-numeric or
     /// too-short data row.
     TraceParseError(String),
+    /// [`crate::ethdiff::parse`]: an `ETHDIFF1` trace file is malformed (bad
+    /// magic, truncated, an id outside the id space, unsorted ids, trailing
+    /// bytes). Caller input, never a panic.
+    TraceFormat(String),
     /// [`crate::report::Table::parse`]: a results CSV has no header row, or
     /// a data row has fewer fields than the header — reading a file a prior
     /// bench run wrote, never a compile-time asset (ONR-005). A merely
@@ -60,6 +64,7 @@ impl fmt::Display for BenchError {
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::UnknownConfig { name } => write!(f, "unknown paper config: {name}"),
             Self::TraceParseError(msg) => write!(f, "trace parse error: {msg}"),
+            Self::TraceFormat(msg) => write!(f, "malformed ETHDIFF1 trace: {msg}"),
             Self::ReportParseError(msg) => write!(f, "report: results CSV parse error: {msg}"),
         }
     }
@@ -90,6 +95,7 @@ mod tests {
                 name: "nope".into(),
             },
             BenchError::TraceParseError("bad row".into()),
+            BenchError::TraceFormat("bad magic".into()),
             BenchError::ReportParseError("bad row".into()),
         ];
         let mut seen = std::collections::HashSet::new();

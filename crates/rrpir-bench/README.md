@@ -30,6 +30,7 @@ $ scripts/t3-timetravel.sh --config dev-frodo     # time-travel cost, a fraction
 $ scripts/t4-incremental.sh --config dev-frodo    # incremental cost, seconds
 $ scripts/t5-pin-policy.sh --config dev-frodo     # pin-policy comparison, well under a second
 $ scripts/t6-eth.sh --config dev-simple           # eth_getBalance across history, well under a second
+$ scripts/t7-trace.sh --config dev-simple         # the real-trace workload on the generated dev trace, seconds
 $ scripts/report.sh                               # CSVs -> results/report/{summary.md,tables.tex}
 $ scripts/smoke.sh                                # every bench, tiny configs
 $ scripts/reproduce-all.sh --dev                  # the whole pipeline above, dev scale, minutes
@@ -61,7 +62,11 @@ history records.
 | `measure` | `measure`/`Stats`, the warm-up-then-repeat timing harness |
 | `report` | `build_report`, the CSV-to-Markdown/LaTeX report generator |
 | `staleness_build` | exact-count batch construction and incremental support growth (`GrowingStaleness`, `log_grid`) — used by `t1_staleness_ops`, `f1_epoch`, `f2_staleness_curve`, `t3_timetravel` |
-| `t5_sim` | the pure combinatorial pin-policy simulator and the offline-optimum DP — used by `t5_pin_policy` |
+| `t5_sim` | the pure combinatorial pin-policy simulator and the whole-state offline-optimum DP — used by `t5_pin_policy` and `t7_trace` |
+| `cell_sim` | the per-cell break-even rule `BE(θ)` and the per-cell offline optimum, checked against the real client |
+| `sim_rows` | the policy-table CSV columns T5 and T7's ops mode share |
+| `ethdiff` | the `ETHDIFF1` balance-change trace of T7: validating loader, dev generator, query schedule |
+| `t7_replay` | T7 clock/archive: a block of changed accounts as real database updates |
 | `workload` | seeded synthetic records and change sets |
 | `bin/paper_constants` | prints/records `N0` |
 | `bin/report` | thin CLI over `report::build_report` |
@@ -72,6 +77,7 @@ history records.
 | `benches/t3_timetravel` | time travel: `t`-independent server cost, client as-of overhead, history, archive storage |
 | `benches/t4_incremental` | incremental insert/update/delete throughput, resize amortization, growth without a new hint |
 | `benches/t5_pin_policy` | the pin-moving policies vs the offline optimum |
+| `benches/t7_trace` | the real-trace workload: policies (ops mode), real-client clock, version archive (`docs/t7-trace.md`) |
 | `benches/t6_eth` | `eth_getBalance` across history: the CANS 2026 mainnet window replayed through the time-travel keyword PIR |
 
 `t3_timetravel`'s `archive_point_payload_bytes` column is the payload of

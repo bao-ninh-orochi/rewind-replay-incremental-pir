@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name    = "t6_eth"
 harness = false
+
+[[bench]]
+name    = "t7_trace"
+harness = false

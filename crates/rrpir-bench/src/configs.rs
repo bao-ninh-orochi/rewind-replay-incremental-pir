@@ -71,14 +71,31 @@ impl PaperConfig {
         &self,
         lwe_dim: Option<u32>,
     ) -> Result<(LweConfig, Layout), rrpir_lwe::LweError> {
+        self.resolve_shape(lwe_dim, self.num_records, self.record_bits)
+    }
+
+    /// [`PaperConfig::resolve`] for another database shape on the same
+    /// scheme: `num_records` records of `record_bits` bits (T7 resolves the
+    /// real trace's account count and the 112-bit balance record this way, so
+    /// the geometry is still derived only through `index_pir_params`).
+    ///
+    /// # Errors
+    ///
+    /// As [`PaperConfig::resolve`].
+    pub fn resolve_shape(
+        &self,
+        lwe_dim: Option<u32>,
+        num_records: u32,
+        record_bits: u32,
+    ) -> Result<(LweConfig, Layout), rrpir_lwe::LweError> {
         match self.scheme {
             SchemeKind::Frodo => {
                 let n = lwe_dim.unwrap_or(Frodo::DEFAULT_LWE_DIM);
-                index_pir_params::<Frodo>(n, self.num_records, self.record_bits, DEFAULT_KAPPA)
+                index_pir_params::<Frodo>(n, num_records, record_bits, DEFAULT_KAPPA)
             }
             SchemeKind::Simple => {
                 let n = lwe_dim.unwrap_or(Simple::DEFAULT_LWE_DIM);
-                index_pir_params::<Simple>(n, self.num_records, self.record_bits, DEFAULT_KAPPA)
+                index_pir_params::<Simple>(n, num_records, record_bits, DEFAULT_KAPPA)
             }
         }
     }

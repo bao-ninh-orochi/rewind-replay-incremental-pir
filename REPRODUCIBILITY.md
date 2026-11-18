@@ -9,6 +9,15 @@ so a swap-inducing memory regression can be caught before it corrupts a measurem
 "Memory" below), and so the numbers here are traceable back to the exact commit and machine
 that produced them.
 
+**Status of the figures in this file.** The wall-clock, peak-RSS and major-fault figures below
+describe one full paper-scale run on a 16 GiB Apple Silicon laptop (the "M1 run", commit
+`df0064c84954`). That run is **historical**: it predates #16-#18 and every change since (the
+per-cell rule, the lazy correction, the new benches), and the laptop is no longer the
+measurement machine. Paper-scale numbers are produced on a cloud VM by the procedure in "Cloud
+procedure" below; the M1 figures are kept only as provenance and as a rough guide to the
+relative cost of each step. New IDs and columns (T5's per-cell model, T7, the build variants)
+have no recorded paper-scale run yet.
+
 **Read this before running anything at paper scale**: several steps take from minutes to a
 few hours (`t1-costs.sh`'s `simple-20` config alone runs `Setup` on the order of `10^12`
 multiply-adds). Every script prints its own progress; `reproduce-all.sh` additionally prints
@@ -161,7 +170,7 @@ $ scripts/reproduce-all.sh --skip t6      # every ID except T6
 ```
 
 Runs every ID's own script below, in order, at that script's own paper-scale default config
-matrix, then `scripts/report.sh`. Expect **one to a few hours** total (see the per-step
+matrix, then `scripts/report.sh` (steps: n0, t1, f1, f2, t3, t4, t5, t6, t7, t7real, builds, report). Expect **several hours** total (see the per-step
 wall-clock below); it prints each step's expected wall-clock before starting it and logs the
 measured one to `$RRPIR_RESULTS_DIR/reproduce-all.log`. It is the only job that should be
 running on the machine while it runs — every timed region is single-threaded, but the
@@ -192,6 +201,8 @@ distinguishes a real run's output from throwaway dev-scale test data and nothing
 | T4 | §5 | `scripts/t4-incremental.sh` | `t4_incremental.csv` | ″ | 4m28s | 6526 MiB | 271 |
 | T5 | §8.2 | `scripts/t5-pin-policy.sh` | `t5_pin_policy.csv` | ″ | 0m06s | 46 MiB | 249 |
 | T6 | §9 | `scripts/t6-eth.sh` | `t6_eth_blocks.csv`, `t6_eth.csv` | ″ | 0m22s | 3457 MiB | 52 |
+| T7 | §9 | `scripts/t7-trace.sh` (ops; `--mode real` for clock and archive) | `t7_trace.csv`, `t7_clock.csv`, `t7_archive.csv` | ″ | not yet run at paper scale | — | — |
+| builds | §8 | `scripts/build-variants.sh` | the T1 and F2 CSVs, rows tagged by `build` | ″ | not yet run | — | — |
 | report | — | `scripts/report.sh` | reads all of the above | `results/report/{summary.md,tables.tex}` | 0.77s | 7 MiB | 7 |
 | **Total** | | | | | **≈1h59m** | | |
 
@@ -271,6 +282,65 @@ all 959 trace blocks). Dominated by two serial per-segment `Setup` calls at stor
 (the keyword layer has no parallel `Setup` path); this cost is untimed and excluded from every
 CSV column, but is the reason this step's wall-clock is minutes rather than seconds.
 
+### T7 — real trace
+
+`scripts/t7-trace.sh` needs the `ETHDIFF1` trace (not in the repository: `docs/t7-trace.md` has
+its provenance and sha256); point `RRPIR_ETH_TRACE` at it. Without it the bench runs on a small
+generated trace and the script warns that the rows are not the real workload. **Ops mode** (the
+default) is pure counting at full scale: about 1 s and 180 MiB on the day trace, about 5 s and
+1 GiB on the week (measured on the development laptop, which is fine for this mode), plus about
+2 minutes per price triple and `Q` for the whole-state optimum on the day (about 1.8 ns per
+inner step). **Clock** and **archive** modes (`--mode real`) build a real server at a paper
+config; they are for the cloud VM (estimates, no paper-scale run yet: 15 to 30 minutes per
+config; the archive's index for a week is several GiB). Time prices for the time columns and
+the second `theta` are forwarded flags (`-- --price-rewind-ns ... --price-settle-ns ...`),
+measured by T1.
+
+### Build variants
+
+`scripts/build-variants.sh` compiles the same code three ways (baseline x86-64/SSE2, `v3`/AVX2,
+`v4`/AVX-512; no `unsafe`, no intrinsics), each in its own target directory, and runs T1 and F2
+under each, tagging rows with `build` (`RRPIR_BUILD_TAG`). It runs only on an x86-64 host, and
+a variant only where the CPU has the features.
+
+## Cloud procedure (paper numbers)
+
+The numbers in the paper are measured on a rented cloud VM, not on a development machine. The
+procedure is generic; it uses no particular provider, account or project.
+
+1. **Instance.** A compute-optimised x86-64 VM with 16 vCPUs, **SMT off** (so every vCPU is a full
+   physical core and no measured thread shares one), at least 64 GiB of RAM (T1 needs about 9 GiB,
+   but F1's two precomputed streams, the clock mode's streams and the archive index of a week
+   are larger), a local SSD, and a CPU with AVX-512 if the build variants (`v4`) are wanted.
+   Record the instance type and CPU in `docs/bench-machine.md`. Disable frequency scaling if the
+   provider allows, and leave the machine idle apart from the run.
+2. **Prepare.** Install the pinned toolchain (`rust-toolchain.toml`), `tmux` and `git`; clone
+   the repository at the commit to measure (a clean checkout, `git rev-parse --short=12 HEAD`
+   goes into every CSV row); copy the trace file over (`docs/t7-trace.md`) and verify its
+   sha256.
+3. **Run inside `tmux`** (the run takes hours; an SSH drop must not kill it). Point
+   `RRPIR_RESULTS_DIR` outside the checkout and `RRPIR_ETH_TRACE` at the week trace, then:
+
+   ```console
+   $ export RRPIR_RESULTS_DIR=$HOME/results RRPIR_ETH_TRACE=$HOME/trace-week.bin
+   $ scripts/reproduce-all.sh 2>&1 | tee run.log
+   ```
+
+   `reproduce-all.sh` runs every step in order, prints each step's expected wall-clock first and
+   logs the measured wall-clock, peak RSS and major page faults to
+   `$RRPIR_RESULTS_DIR/reproduce-all.log`. Use `--skip <ids>` to leave steps out (`t6`, `t7real`,
+   `builds`, ...), and pass measured time prices to T7 by running `scripts/t7-trace.sh` directly
+   after T1 (`-- --price-rewind-ns ... --price-settle-ns ... --price-maintain-ns ...`).
+   Use the whole-state optimum on the week only deliberately (`-- --opt-dp-limit 1000000000000`,
+   about 26 minutes per price triple).
+4. **Verify.** Read the log: a step with more than 1000 major page faults paged and must be
+   re-run alone (delete only its CSV, re-run its script, then `scripts/report.sh`).
+5. **Copy out, then delete the VM.** Copy `$RRPIR_RESULTS_DIR` (CSVs, `report/`, the log) and
+   `run.log` somewhere durable before tearing the instance down: nothing tracks them.
+
+Never run a paper-scale step on a 16 GiB development machine: the M1 run's memory history
+("Memory" above) shows what paging does to a timed region.
+
 ## What changed since the recorded run
 
 Three PRs landed after the run above, and no paper-scale run has been made since. Each fixes or
@@ -313,12 +383,13 @@ benchmark in this document was run to produce it:
 1. Start from a clean clone of `main` and note its commit (`git rev-parse --short=12 HEAD`);
    every CSV row records its own `git_commit` too, but the run itself is worth logging against
    it up front.
-2. Use an otherwise idle machine, with memory-heavy applications closed first — it is the only
-   job that should be running (see "One-command reproduction" above). 16 GiB is enough; this
-   document's historical run used the machine in `docs/bench-machine.md`.
-3. Run `./scripts/reproduce-all.sh`. Expect on the order of two hours end to end, per the
-   historical total above; the script prints each step's own expected wall-clock before it
-   starts.
+2. Use the cloud VM of "Cloud procedure" above (an otherwise idle machine, the only job
+   running; at least 64 GiB of RAM now that F1, T7 clock and T7 archive hold larger streams).
+   The historical M1 run used the machine in `docs/bench-machine.md`.
+3. Run `./scripts/reproduce-all.sh`. The previous cloud run took about 1h10m without T6; the
+   new steps add roughly an hour (F1 grew to an estimated 2 to 2.5 hours, `builds` about an
+   hour, `t7real` under an hour); the script prints each step's own expected wall-clock before
+   it starts.
 4. Read `$RRPIR_RESULTS_DIR/reproduce-all.log` afterwards. A step the log warns on — more than
    1000 major page faults, or (macOS only) more than `max(10 000, peak-RSS pages / 10)` memory
    compressor decompressions — must be re-run alone before its numbers are trusted. CSVs are

@@ -35,15 +35,19 @@
 //! on nor is corrupted by the buffer's drifting contents (S8/D2; see
 //! `t1_staleness_ops.rs`'s matching fix for the full reasoning). `recover_ns`
 //! and `replay_ns` reuse one already-rewound-to-the-pin input across every
-//! repetition (neither mutates its input). `rewind_server_ns` is not
-//! measured separately: `Server::answer_rewound` runs the exact same
-//! `rewind` call this bench already times as `rewind_full_ns` (after an
-//! excluded `Answer` computation), so that value is written into both
-//! columns.
+//! repetition (neither mutates its input). **There is no server-Rewind
+//! column**: `Server::answer_rewound` runs the exact same `rewind` call as
+//! `rewind_full_ns` (after an `Answer` this bench excludes), so such a column
+//! was a second copy of `rewind_full_*` and is gone; read the server's Rewind
+//! off `rewind_full_*`. The lazy decode (`recover_lazy`, no Rewind, no
+//! Replay) is timed in full and restricted form (`lazy_*`), and
+//! `client_total_lazy_ns` is `Query + lazy_restricted` next to
+//! `client_total_ns` (`Query + Rewind + Recover + Replay`).
 //!
 //! # Self-checks
 //!
-//! Once per config, before the grid loop: a fresh `Query`/`Answer`/
+//! At every grid point the lazy decode is asserted equal to the live
+//! record. Once per config, before the grid loop: a fresh `Query`/`Answer`/
 //! `Recover` round-trip against the known initial record (`c=0`). Once per
 //! `(config, spread)`, after the grid loop: the full `Rewind`+`Recover`+
 //! `Replay` pipeline at the *largest* achieved `c` reproduces the live
@@ -58,7 +62,10 @@ use rrpir_bench::env::RunMeta;
 use rrpir_bench::measure::{Stats, measure};
 use rrpir_bench::staleness_build::{GrowingStaleness, Spread, log_grid};
 use rrpir_bench::workload::{random_records, seeded_rng};
-use rrpir_lwe::{Database, LweScheme, Setup, answer, query, random_seed, recover, setup_parallel};
+use rrpir_lwe::{
+    CellDelta, Database, LweScheme, Setup, answer, query, random_seed, recover, recover_lazy,
+    setup_parallel,
+};
 use rrpir_uipir::{Server, Staleness, TranscriptBounds, replay, rewind, rewind_restricted};
 use std::hint::black_box;
 
@@ -78,18 +85,23 @@ struct Cli {
 const HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup",
+    "git_commit", "machine", "build", "reps", "warmup",
     "spread", "c", "c_over_nw",
     "query_median_ns", "query_mean_ns", "query_min_ns", "query_max_ns", "query_stddev_ns",
     "rewind_restricted_median_ns", "rewind_restricted_mean_ns", "rewind_restricted_min_ns",
     "rewind_restricted_max_ns", "rewind_restricted_stddev_ns",
     "rewind_full_median_ns", "rewind_full_mean_ns", "rewind_full_min_ns", "rewind_full_max_ns",
     "rewind_full_stddev_ns",
-    "rewind_server_median_ns", "rewind_server_mean_ns", "rewind_server_min_ns",
-    "rewind_server_max_ns", "rewind_server_stddev_ns",
     "recover_median_ns", "recover_mean_ns", "recover_min_ns", "recover_max_ns", "recover_stddev_ns",
     "replay_median_ns", "replay_mean_ns", "replay_min_ns", "replay_max_ns", "replay_stddev_ns",
     "client_total_ns",
+    // The lazy (secret-side) decode `recover_lazy` replaces Rewind + Recover +
+    // Replay: `lazy_*` is the whole decode (it includes Recover's n*w part).
+    "lazy_full_median_ns", "lazy_full_mean_ns", "lazy_full_min_ns", "lazy_full_max_ns",
+    "lazy_full_stddev_ns",
+    "lazy_restricted_median_ns", "lazy_restricted_mean_ns", "lazy_restricted_min_ns",
+    "lazy_restricted_max_ns", "lazy_restricted_stddev_ns",
+    "client_total_lazy_ns",
 ];
 
 fn stats_fields(s: &Stats) -> [String; 5] {
@@ -309,6 +321,58 @@ fn run<S: LweScheme>(
                 )
             });
 
+            // The lazy decode (N1 R1): no Rewind, no Replay. Full = every
+            // cell of `F` handed in, restricted = only `index`'s residue
+            // class; both prebuilt outside the timers. Self-checked against
+            // the live record before anything is written.
+            let all_cells = staleness.to_cell_deltas();
+            let ell = layout.records_per_row();
+            let class_cells: Vec<CellDelta> = staleness
+                .records_with_residue(ell, index % ell)
+                .flat_map(|(record, cells)| {
+                    cells.iter().map(move |&(cell, delta)| CellDelta {
+                        record,
+                        cell,
+                        delta,
+                    })
+                })
+                .collect();
+            let lazy = recover_lazy::<S, _>(
+                &bundle.params,
+                &bundle.hint,
+                &query_state,
+                &ans_current.answer,
+                all_cells.iter().copied(),
+            )?;
+            assert_eq!(
+                lazy.0,
+                server.db().record(index),
+                "{}/{}: spread={spread:?} c={c}: recover_lazy does not decode the current record",
+                cfg.name,
+                S::NAME
+            );
+            let lazy_full_stats = measure(warmup, reps, || {
+                recover_lazy::<S, _>(
+                    black_box(&bundle.params),
+                    black_box(&bundle.hint),
+                    black_box(&query_state),
+                    black_box(&ans_current.answer),
+                    black_box(&all_cells).iter().copied(),
+                )
+                .expect("recover_lazy on our own answer cannot fail")
+            });
+            let lazy_restricted_stats = measure(warmup, reps, || {
+                recover_lazy::<S, _>(
+                    black_box(&bundle.params),
+                    black_box(&bundle.hint),
+                    black_box(&query_state),
+                    black_box(&ans_current.answer),
+                    black_box(&class_cells).iter().copied(),
+                )
+                .expect("recover_lazy on our own answer cannot fail")
+            });
+            let client_total_lazy_ns = query_stats.median_ns + lazy_restricted_stats.median_ns;
+
             let client_total_ns = query_stats.median_ns
                 + rewind_restricted_stats.median_ns
                 + recover_stats.median_ns
@@ -329,6 +393,7 @@ fn run<S: LweScheme>(
                 common.seed.to_string(),
                 meta.git_commit.clone(),
                 meta.machine.clone(),
+                meta.build.clone(),
                 reps.to_string(),
                 warmup.to_string(),
                 (if spread == Spread::Uniform {
@@ -343,10 +408,12 @@ fn run<S: LweScheme>(
             row.extend(stats_fields(&query_stats));
             row.extend(stats_fields(&rewind_restricted_stats));
             row.extend(stats_fields(&rewind_full_stats));
-            row.extend(stats_fields(&rewind_full_stats)); // rewind_server_ns: same call, see module docs.
             row.extend(stats_fields(&recover_stats));
             row.extend(stats_fields(&replay_stats));
             row.push(client_total_ns.to_string());
+            row.extend(stats_fields(&lazy_full_stats));
+            row.extend(stats_fields(&lazy_restricted_stats));
+            row.push(client_total_lazy_ns.to_string());
             spread_rows.push(row);
         }
 

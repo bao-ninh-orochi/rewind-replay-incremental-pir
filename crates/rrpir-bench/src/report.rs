@@ -420,6 +420,7 @@ fn section_n0(source: &dyn CsvSource) -> Section {
 const T1_BASE_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("setup_s", "Setup (s)"),
     ("hint_bytes", "hint (B)"),
     ("query_bytes", "query (B)"),
@@ -446,6 +447,7 @@ const T1_PHASE_A_COLUMNS: &[(&str, &str)] = &[
 const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("spread", "spread"),
     ("c", "c"),
     (
@@ -453,8 +455,12 @@ const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
         "Rewind, restricted (ns/cell)",
     ),
     ("rewind_full_ns_per_cell", "Rewind, full (ns/cell)"),
-    ("rewind_server_median_ns", "Rewind, server (ns)"),
     ("replay_median_ns", "Replay (ns)"),
+    ("lazy_full_ns_per_cell", "lazy correction, full (ns/cell)"),
+    (
+        "lazy_restricted_ns_per_cell",
+        "lazy correction, restricted (ns/cell)",
+    ),
     ("patch_ns_per_cell", "patch, client (ns/cell)"),
     (
         "service_patch_ns_per_cell",
@@ -464,6 +470,9 @@ const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
         "repair_ns_per_cell_per_pair",
         "prepared-pair repair (ns/cell/pair)",
     ),
+    ("theta_time_full", "θ (patch/Rewind, full)"),
+    ("theta_time_restricted", "θ (patch/Rewind, restricted)"),
+    ("theta_time_lazy_full", "θ (patch/lazy, full)"),
 ];
 
 fn section_t1(source: &dyn CsvSource) -> Section {
@@ -531,6 +540,7 @@ fn section_t1(source: &dyn CsvSource) -> Section {
 const T2_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("spread", "spread"),
     ("c", "c"),
     ("patch_ns_per_cell", "patch (ns/cell)"),
@@ -567,7 +577,7 @@ fn opt_f64_to_field(v: Option<f64>) -> String {
 /// see the module docs for the exact formulas and the `Q*`/`maintain`
 /// caveat.
 fn derive_t2(staleness: &Table) -> Table {
-    let mut maintain: HashMap<(String, String, String), f64> = HashMap::new();
+    let mut maintain: HashMap<(String, String, String, String), f64> = HashMap::new();
     for row in staleness.rows() {
         if let (Some(update_kind), Some(v)) = (
             row.get_nonempty("update_kind"),
@@ -576,6 +586,7 @@ fn derive_t2(staleness: &Table) -> Table {
             let key = (
                 row.get("config").unwrap_or_default().to_string(),
                 row.get("backend").unwrap_or_default().to_string(),
+                row.get_nonempty("build").unwrap_or("baseline").to_string(),
                 update_kind.to_string(),
             );
             maintain.insert(key, v);
@@ -607,8 +618,14 @@ fn derive_t2(staleness: &Table) -> Table {
             _ => None,
         };
         let update_kind = maintain_update_kind_for_spread(spread);
+        let build = row.get_nonempty("build").unwrap_or("baseline").to_string();
         let maintain_v = maintain
-            .get(&(config.clone(), backend.clone(), update_kind.to_string()))
+            .get(&(
+                config.clone(),
+                backend.clone(),
+                build.clone(),
+                update_kind.to_string(),
+            ))
             .copied();
         let q_star = match (patch, maintain_v, restricted) {
             (Some(p), Some(m), Some(r)) if r != 0.0 && p > m => Some((p - m) / r),
@@ -623,6 +640,7 @@ fn derive_t2(staleness: &Table) -> Table {
         rows.push(vec![
             config,
             backend,
+            build,
             spread.to_string(),
             row.get("c").unwrap_or_default().to_string(),
             opt_f64_to_field(patch),
@@ -689,16 +707,206 @@ fn section_t2(source: &dyn CsvSource) -> Section {
     }
 }
 
+/// The builds `t1_lwe_ops`/`t1_staleness_ops` rows carry, in the order the
+/// side-by-side table shows them (`baseline`, `v3`, `v4`, then any other tag
+/// alphabetically). A CSV with no `build` column is one `baseline` build.
+fn builds_in(tables: &[&Table]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for t in tables {
+        for row in t.rows() {
+            let b = row.get_nonempty("build").unwrap_or("baseline").to_string();
+            if !found.contains(&b) {
+                found.push(b);
+            }
+        }
+    }
+    let rank = |b: &str| ["baseline", "v3", "v4"].iter().position(|x| *x == b);
+    found.sort_by(|a, b| match (rank(a), rank(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    });
+    found
+}
+
+/// Per-cell quantities of T1 phase B shown per build, `(csv column, label)`.
+const BUILD_STALENESS_METRICS: &[(&str, &str)] = &[
+    ("patch_ns_per_cell", "patch (ns/cell)"),
+    ("rewind_full_ns_per_cell", "Rewind, full (ns/cell)"),
+    (
+        "rewind_restricted_ns_per_cell",
+        "Rewind, restricted (ns/cell)",
+    ),
+    ("lazy_full_ns_per_cell", "lazy correction, full (ns/cell)"),
+];
+
+/// Base-scheme quantities of `t1_lwe_ops` shown per build.
+const BUILD_BASE_METRICS: &[(&str, &str)] = &[
+    ("answer_median_ns", "Answer (ns)"),
+    ("answer_gbps_logical", "Answer (GB/s, logical)"),
+    ("recover_median_ns", "Recover (ns)"),
+];
+
+/// Pivot `table` to one row per `key_cols` value (at its largest `c`, if a
+/// `c` column exists) with `metrics` once per build side by side. Returns
+/// the pivoted table and its `(column, label)` list.
+fn pivot_builds(
+    table: &Table,
+    key_cols: &[&str],
+    metrics: &[(&str, &str)],
+    builds: &[String],
+) -> (Table, Vec<(String, String)>) {
+    use std::collections::BTreeMap;
+    type Cell = BTreeMap<(String, String), String>; // (build, metric) -> value
+    let mut groups: BTreeMap<Vec<String>, (f64, Cell)> = BTreeMap::new();
+    for row in table.rows() {
+        if key_cols.contains(&"spread") && row.get_nonempty("spread").is_none() {
+            continue; // a Phase A row
+        }
+        let key: Vec<String> = key_cols
+            .iter()
+            .map(|c| {
+                row.get("*").map_or_else(String::new, |_| String::new())
+                    + row.get(c).unwrap_or_default()
+            })
+            .collect();
+        let c = row.get_f64("c").unwrap_or(0.0);
+        let build = row.get_nonempty("build").unwrap_or("baseline").to_string();
+        let entry = groups
+            .entry(key)
+            .or_insert((f64::NEG_INFINITY, BTreeMap::new()));
+        if c > entry.0 {
+            entry.0 = c;
+            entry.1.clear();
+        }
+        if c == entry.0 {
+            for (m, _) in metrics {
+                if let Some(v) = row.get_nonempty(m) {
+                    entry
+                        .1
+                        .insert((build.clone(), (*m).to_string()), v.to_string());
+                }
+            }
+        }
+    }
+    let mut cols: Vec<(String, String)> = key_cols
+        .iter()
+        .map(|c| ((*c).to_string(), (*c).to_string()))
+        .collect();
+    if table.rows().any(|r| r.get("c").is_some()) {
+        cols.push(("c".to_string(), "c".to_string()));
+    }
+    for (m, label) in metrics {
+        for b in builds {
+            cols.push((format!("{m}__{b}"), format!("{label} [{b}]")));
+        }
+    }
+    let header: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+    let has_c = header.iter().any(|h| h == "c");
+    let rows = groups
+        .into_iter()
+        .map(|(key, (c, cell))| {
+            let mut r = key;
+            if has_c {
+                r.push(c.to_string());
+            }
+            for (m, _) in metrics {
+                for b in builds {
+                    r.push(
+                        cell.get(&((*b).clone(), (*m).to_string()))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            r
+        })
+        .collect();
+    (Table::new(header, rows), cols)
+}
+
+/// T1d: patch, Rewind, the lazy correction and Answer per build (`baseline`,
+/// `v3`, `v4`; `scripts/build-variants.sh`) side by side.
+fn section_builds(source: &dyn CsvSource) -> Section {
+    const TITLE: &str = "Build variants: patch, Rewind, lazy, Answer (SSE2 / AVX2 / AVX-512)";
+    let staleness = match load(source, "t1_staleness_ops") {
+        Ok(t) => t,
+        Err(e) => return parse_error("T1d", TITLE, "t1_staleness_ops", &e),
+    };
+    let base = match load(source, "t1_lwe_ops") {
+        Ok(t) => t,
+        Err(e) => return parse_error("T1d", TITLE, "t1_lwe_ops", &e),
+    };
+    if staleness.is_none() && base.is_none() {
+        return not_run(
+            "T1d",
+            TITLE,
+            "t1_staleness_ops",
+            "scripts/build-variants.sh",
+        );
+    }
+    let tables: Vec<&Table> = staleness.iter().chain(base.iter()).collect();
+    let builds = builds_in(&tables);
+    if builds.len() < 2 {
+        return Section {
+            markdown: format!(
+                "### T1d — {TITLE}\n\nonly one build ({}) in the CSVs; run \
+                 `scripts/build-variants.sh` for the `v3`/`v4` builds (x86-64 hosts only).\n\n",
+                builds.join(", ")
+            ),
+            latex: format!("% T1d ({TITLE}): only one build in the CSVs\n\n"),
+        };
+    }
+    let note = "One row per (config, backend, spread) at its largest staleness `c`, one column per \
+        quantity and build. The three builds are the same code compiled with different `RUSTFLAGS` \
+        (no `unsafe`, no intrinsics): `baseline` x86-64 (SSE2), `v3` x86-64-v3 (AVX2), `v4` \
+        x86-64-v4 (AVX-512).";
+    let mut markdown = String::new();
+    let mut latex = String::new();
+    if let Some(t) = &staleness {
+        let (pivot, cols) = pivot_builds(
+            t,
+            &["config", "backend", "spread"],
+            BUILD_STALENESS_METRICS,
+            &builds,
+        );
+        let cols_ref: Vec<(&str, &str)> =
+            cols.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let s = table_section("T1d", TITLE, note, "t1d", &cols_ref, &pivot);
+        markdown.push_str(&s.markdown);
+        latex.push_str(&s.latex);
+    }
+    if let Some(t) = &base {
+        let (pivot, cols) = pivot_builds(t, &["config", "backend"], BUILD_BASE_METRICS, &builds);
+        let cols_ref: Vec<(&str, &str)> =
+            cols.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let s = table_section(
+            "T1d",
+            "Build variants: Answer and Recover",
+            "",
+            "t1d-base",
+            &cols_ref,
+            &pivot,
+        );
+        markdown.push_str(&s.markdown);
+        latex.push_str(&s.latex);
+    }
+    Section { markdown, latex }
+}
+
 const F1_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
     ("workload", "workload"),
     ("strategy", "strategy"),
+    ("theta", "θ"),
     ("q", "Q"),
     ("client_total_median_ns", "client total (ns)"),
     ("strategy_median_ns", "maintenance+patch (ns)"),
     ("close_median_ns", "closing move (ns)"),
     ("pin_moves", "pin moves"),
+    ("settled_cells", "settled cells"),
     ("ratio_vs_patch_every_batch", "time ratio"),
     ("op_ratio_vs_patch_every_batch", "op ratio"),
     ("paper_bound_q_plus_1_over_n", "(Q+1)/n bound"),
@@ -712,7 +920,9 @@ const F1_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
-const F1_NOTE: &str = "Ratios are against `patch-every-batch` at the same workload and `Q`. \
+const F1_NOTE: &str = "Ratios are against `patch-every-batch` (prior work written directly: the entries go \
+straight to the patch, no `F`) at the same workload and `Q`; `patch-every-batch-via-f` is the old \
+through-`F` variant. `per-cell-be` is the per-cell rule `BE(θ)`. \
 *time ratio* divides median wall-clock; *op ratio* divides exact multiply-add/addition counts \
 (`maintain+rewind+patch`) -- only the op ratio is in the unit of the paper's `(Q+1)/n` bound \
 (§2.3). The plain columns stop \"until the pin moves\"; the *whole epoch* columns add a closing \
@@ -746,6 +956,7 @@ fn section_f1(source: &dyn CsvSource) -> Section {
 const F2_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("spread", "spread"),
     ("c", "c"),
     ("c_over_nw", "c/(nw)"),
@@ -755,6 +966,9 @@ const F2_COLUMNS: &[(&str, &str)] = &[
     ("recover_median_ns", "Recover (ns)"),
     ("replay_median_ns", "Replay (ns)"),
     ("client_total_ns", "client total (ns)"),
+    ("lazy_full_median_ns", "lazy decode, full (ns)"),
+    ("lazy_restricted_median_ns", "lazy decode, restricted (ns)"),
+    ("client_total_lazy_ns", "client total, lazy (ns)"),
 ];
 
 fn section_f2(source: &dyn CsvSource) -> Section {
@@ -922,16 +1136,24 @@ fn section_t4(source: &dyn CsvSource) -> Section {
 const T5_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("lwe_dim", "n"),
+    ("records_per_row", "ℓ"),
+    ("touch", "touch"),
     ("trace", "trace"),
     ("policy", "policy"),
-    ("q_max", "Q max"),
+    ("theta", "θ"),
+    ("semantics", "semantics"),
     ("queries", "queries"),
     ("first_move_query", "first move (query #)"),
-    ("first_move_at", "first move (event #)"),
     ("moves", "moves"),
-    ("total_cost", "total cost"),
-    ("opt_cost", "offline OPT"),
-    ("ratio", "ratio"),
+    ("maintain_entries", "F entries"),
+    ("rewind_ops", "rewind cells"),
+    ("settled_cells", "settled cells"),
+    ("peak_support", "peak |supp F|"),
+    ("total_madds", "total (madds)"),
+    ("opt_cell_madds", "per-cell OPT"),
+    ("opt_whole_madds", "whole-state OPT"),
+    ("ratio_cell_opt", "ratio / per-cell OPT"),
+    ("ratio_whole_opt", "ratio / whole-state OPT"),
 ];
 
 fn section_t5(source: &dyn CsvSource) -> Section {
@@ -1015,6 +1237,127 @@ fn section_t6(source: &dyn CsvSource) -> Section {
     }
 }
 
+const T7_OPS_COLUMNS: &[(&str, &str)] = &[
+    ("config", "config"),
+    ("trace", "trace"),
+    ("lwe_dim", "n"),
+    ("records_per_row", "ℓ"),
+    ("k_cells", "k"),
+    ("q_per_day", "Q/day"),
+    ("policy", "policy"),
+    ("theta", "θ"),
+    ("maintain_per_day", "F entries/day"),
+    ("rewind_per_day", "rewind cells/day"),
+    ("settled_per_day", "settled cells/day"),
+    ("madds_per_day", "madds/day"),
+    ("ns_per_day", "ns/day"),
+    ("peak_support", "peak |supp F|"),
+    ("ratio_cell_opt", "ratio / per-cell OPT"),
+    ("ratio_whole_opt", "ratio / whole-state OPT"),
+    ("ratio_cell_opt_ns", "ratio / per-cell OPT (time)"),
+];
+
+const T7_CLOCK_COLUMNS: &[(&str, &str)] = &[
+    ("config", "config"),
+    ("build", "build"),
+    ("trace", "trace"),
+    ("days", "days"),
+    ("q_per_day", "Q/day"),
+    ("strategy", "strategy"),
+    ("theta", "θ"),
+    ("maintain_s_per_day", "maintain (s/day)"),
+    ("rewind_s_per_day", "rewind+recover (s/day)"),
+    ("settle_s_per_day", "settle/patch (s/day)"),
+    ("total_s_per_day", "total (s/day)"),
+    ("settled_cells", "settled cells"),
+    ("rewind_cells", "rewind cells"),
+    ("decodes_checked", "decodes checked"),
+];
+
+const T7_ARCHIVE_COLUMNS: &[(&str, &str)] = &[
+    ("config", "config"),
+    ("build", "build"),
+    ("window_label", "window"),
+    ("window_blocks", "blocks"),
+    ("entries_per_block", "entries/block"),
+    ("codec_bytes_per_block", "codec B/block"),
+    ("codec_bytes_per_entry", "codec B/changed cell"),
+    ("fixed_width_bytes_per_entry", "fixed-width B/changed cell"),
+    ("index_points", "index points"),
+    ("index_payload_bytes", "index payload (B)"),
+    ("index_rss_delta_bytes", "process RSS growth (B)"),
+    ("probe", "probe"),
+    ("probe_changes", "probe record: blocks changed"),
+    ("as_of_oldest_median_ns", "as-of, oldest (ns)"),
+    ("as_of_mid_median_ns", "as-of, middle (ns)"),
+    ("as_of_current_median_ns", "as-of, current (ns)"),
+];
+
+fn section_t7(source: &dyn CsvSource) -> Section {
+    const TITLE: &str = "Real-trace workload (§9)";
+    let mut out = Section {
+        markdown: String::new(),
+        latex: String::new(),
+    };
+    let mut push = |s: Section| {
+        out.markdown.push_str(&s.markdown);
+        out.latex.push_str(&s.latex);
+    };
+    push(match load(source, "t7_trace") {
+        Ok(Some(t)) => table_section(
+            "T7a",
+            &format!("{TITLE}: policies, ops mode"),
+            "Exact counts, no LWE: one account is one record, a balance change rewrites its `k` \
+             cells (counts are per-account counters times `k`). Per-cell rows use the cancel-free \
+             model, whole-state rows net semantics; `-` = not computed (the whole-state optimum \
+             is `O(T^2)`). See `docs/t7-trace.md`.",
+            "t7",
+            T7_OPS_COLUMNS,
+            &t,
+        ),
+        Ok(None) => not_run("T7a", TITLE, "t7_trace", "scripts/t7-trace.sh"),
+        Err(e) => parse_error("T7a", TITLE, "t7_trace", &e),
+    });
+    push(match load(source, "t7_clock") {
+        Ok(Some(t)) => table_section(
+            "T7b",
+            &format!("{TITLE}: client clock"),
+            "The real client and server at a paper config, account id mod `N`; client seconds per \
+             simulated day split into maintain (`apply_transcript`), rewind (Rewind + Recover + \
+             Replay) and settle (patches; under the per-cell rule, the part of a query's time \
+             beyond the same decode on the settled client). Every decode is checked against a \
+             shadow database.",
+            "t7-clock",
+            T7_CLOCK_COLUMNS,
+            &t,
+        ),
+        Ok(None) => not_run("T7b", TITLE, "t7_clock", "scripts/t7-trace.sh --mode clock"),
+        Err(e) => parse_error("T7b", TITLE, "t7_clock", &e),
+    });
+    push(match load(source, "t7_archive") {
+        Ok(Some(t)) => table_section(
+            "T7c",
+            &format!("{TITLE}: version archive"),
+            "Bytes of the version archive per block and per changed cell, the client index's \
+             size (one stored point per changed cell; the payload is a lower bound, the RSS growth \
+             a measurement where the platform exposes it) and the as-of latency for the oldest \
+             version of each window (1 hour, 1 day, 1 week of blocks), its middle and the current \
+             version, for the record changed in the most blocks and a typical account.",
+            "t7-archive",
+            T7_ARCHIVE_COLUMNS,
+            &t,
+        ),
+        Ok(None) => not_run(
+            "T7c",
+            TITLE,
+            "t7_archive",
+            "scripts/t7-trace.sh --mode archive",
+        ),
+        Err(e) => parse_error("T7c", TITLE, "t7_archive", &e),
+    });
+    out
+}
+
 // ---------------------------------------------------------------------
 // Top-level report
 // ---------------------------------------------------------------------
@@ -1050,12 +1393,14 @@ pub fn build_report(source: &dyn CsvSource, meta: &RunMeta) -> Report {
         section_n0(source),
         section_t1(source),
         section_t2(source),
+        section_builds(source),
         section_f1(source),
         section_f2(source),
         section_t3(source),
         section_t4(source),
         section_t5(source),
         section_t6(source),
+        section_t7(source),
     ] {
         markdown.push_str(&section.markdown);
         latex.push_str(&section.latex);
@@ -1250,11 +1595,6 @@ mod tests {
             "rewind_restricted_stddev_ns",
             "rewind_restricted_ns_per_cell",
             "restricted_ops",
-            "rewind_server_median_ns",
-            "rewind_server_mean_ns",
-            "rewind_server_min_ns",
-            "rewind_server_max_ns",
-            "rewind_server_stddev_ns",
             "replay_median_ns",
             "replay_mean_ns",
             "replay_min_ns",
@@ -1263,6 +1603,9 @@ mod tests {
             "patch_ns_per_cell",
             "service_patch_ns_per_cell",
             "repair_ns_per_cell_per_pair",
+            "lazy_full_ns_per_cell",
+            "lazy_restricted_ns_per_cell",
+            "theta_time_full",
         ];
         let header: Vec<&str> = COMMON
             .iter()
@@ -1309,8 +1652,8 @@ mod tests {
         // fail.
         let phase_b_values: &[&str] = &[
             "uniform", "100", "2000", "2000", "2000", "2000", "0", "20", "1000", "1000", "1000",
-            "1000", "0", "10", "7", "3000", "3000", "3000", "3000", "0", "300", "300", "300",
-            "300", "0", "1000", "50", "2",
+            "1000", "0", "10", "7", "300", "300", "300", "300", "0", "1000", "50", "2", "0.5",
+            "0.4", "50",
         ];
         let phase_a_blank = vec![""; PHASE_B.len()];
         let phase_b_blank = vec![""; PHASE_A.len()];
@@ -1366,6 +1709,89 @@ mod tests {
         assert!(section.markdown.contains("1274"), "{}", section.markdown);
     }
 
+    /// T5's column list is the schema `t5_pin_policy` writes (`sim_rows`):
+    /// every name in it must be a real column of that bench's header.
+    #[test]
+    fn t5_columns_exist_in_the_bench_schema() {
+        let header: Vec<&str> = crate::sim_rows::SIM_COLUMNS
+            .iter()
+            .copied()
+            .chain(["config", "lwe_dim", "records_per_row", "trace", "q_max"])
+            .collect();
+        for (name, _) in T5_COLUMNS {
+            assert!(header.contains(name), "T5 column {name} is not written");
+        }
+        let row: Vec<String> = (0..header.len()).map(|i| format!("v{i}")).collect();
+        let csv = format!("{}\n{}\n", header.join(","), row.join(","));
+        let section = section_t5(&MemorySource(&[("t5_pin_policy", &csv)]));
+        assert!(
+            !section.markdown.contains("not run"),
+            "{}",
+            section.markdown
+        );
+        assert!(section.markdown.contains("ratio / per-cell OPT"));
+    }
+
+    #[test]
+    fn t7_ops_section_renders_and_reports_not_run() {
+        assert!(section_t7(&MemorySource(&[])).markdown.contains("not run"));
+        let header: Vec<&str> = T7_OPS_COLUMNS.iter().map(|(n, _)| *n).collect();
+        let row: Vec<String> = (0..header.len()).map(|i| format!("v{i}")).collect();
+        let csv = format!("{}\n{}\n", header.join(","), row.join(","));
+        let s = section_t7(&MemorySource(&[("t7_trace", &csv)]));
+        assert!(s.markdown.contains("Q/day") && s.markdown.contains("v5"));
+        assert!(!s.markdown.contains("error reading"));
+        // The clock and archive tables are separate, each "not run" alone.
+        assert!(s.markdown.contains("T7b") && s.markdown.contains("T7c"));
+        assert!(s.markdown.matches("not run").count() == 2, "{}", s.markdown);
+        let cols: Vec<&str> = T7_ARCHIVE_COLUMNS.iter().map(|(n, _)| *n).collect();
+        let row: Vec<String> = (0..cols.len()).map(|i| format!("a{i}")).collect();
+        let csv = format!("{}\n{}\n", cols.join(","), row.join(","));
+        let s2 = section_t7(&MemorySource(&[("t7_archive", &csv)]));
+        assert!(s2.markdown.contains("as-of, oldest (ns)") && s2.markdown.contains("a13"));
+        // A short row is an inline error, not a panic.
+        let bad = section_t7(&MemorySource(&[("t7_trace", "a,b\n1\n")]));
+        assert!(bad.markdown.contains("error reading"));
+    }
+
+    #[test]
+    fn builds_section_pivots_two_builds_side_by_side() {
+        let stale = "config,backend,build,spread,c,patch_ns_per_cell,rewind_full_ns_per_cell,rewind_restricted_ns_per_cell,lazy_full_ns_per_cell\n\
+            frodo-16,frodo,baseline,uniform,100,5,1,1,1\n\
+            frodo-16,frodo,baseline,uniform,1000,250,2,2,2\n\
+            frodo-16,frodo,v3,uniform,100,4,1,1,1\n\
+            frodo-16,frodo,v3,uniform,1000,111,3,3,3\n\
+            frodo-16,frodo,baseline,,,,,,\n";
+        let base = "config,backend,build,answer_median_ns,answer_gbps_logical,recover_median_ns\n\
+            frodo-16,frodo,baseline,900,25,70\n\
+            frodo-16,frodo,v3,800,28,60\n";
+        let s = section_builds(&MemorySource(&[
+            ("t1_staleness_ops", stale),
+            ("t1_lwe_ops", base),
+        ]));
+        assert!(!s.markdown.contains("error reading"), "{}", s.markdown);
+        // Largest c only (1000): baseline 250 and v3 111, never the c=100 rows.
+        assert!(s.markdown.contains("patch (ns/cell) [baseline]"));
+        assert!(
+            s.markdown.contains("| 250 |") && s.markdown.contains("| 111 |"),
+            "{}",
+            s.markdown
+        );
+        assert!(!s.markdown.contains("| 5 |"), "{}", s.markdown);
+        assert!(s.markdown.contains("Answer (ns) [v3]") && s.markdown.contains("| 800 |"));
+        // One build only: a pointer to the script, not a table.
+        let one = section_builds(&MemorySource(&[(
+            "t1_lwe_ops",
+            "config,backend,answer_median_ns\nfrodo-16,frodo,900\n",
+        )]));
+        assert!(one.markdown.contains("only one build"), "{}", one.markdown);
+        assert!(
+            section_builds(&MemorySource(&[]))
+                .markdown
+                .contains("not run")
+        );
+    }
+
     #[test]
     fn t2_reports_not_run_when_t1_staleness_missing() {
         let section = section_t2(&MemorySource(&[]));
@@ -1385,6 +1811,7 @@ mod tests {
         let meta = RunMeta {
             git_commit: "deadbeef".to_string(),
             machine: "dev-mac".to_string(),
+            build: "baseline".to_string(),
         };
         let report = build_report(&MemorySource(&[]), &meta);
         assert!(report.markdown.contains("not run"));
@@ -1400,6 +1827,7 @@ mod tests {
         let meta = RunMeta {
             git_commit: "deadbeef".to_string(),
             machine: "dev-mac".to_string(),
+            build: "baseline".to_string(),
         };
         let report = build_report(&MemorySource(&[("n0_constants", "a,b\n1\n")]), &meta);
         assert!(report.markdown.contains("error reading"));

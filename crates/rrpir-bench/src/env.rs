@@ -18,6 +18,9 @@ pub struct RunMeta {
     pub git_commit: String,
     /// `RRPIR_MACHINE`, or `"unknown"`.
     pub machine: String,
+    /// `RRPIR_BUILD_TAG`, or `"baseline"`: which compiler configuration
+    /// built this binary (module docs).
+    pub build: String,
 }
 
 impl RunMeta {
@@ -26,6 +29,7 @@ impl RunMeta {
         Self::from_vars(
             std::env::var("RRPIR_GIT_COMMIT").ok(),
             std::env::var("RRPIR_MACHINE").ok(),
+            std::env::var("RRPIR_BUILD_TAG").ok(),
         )
     }
 
@@ -34,10 +38,17 @@ impl RunMeta {
     /// `unsafe` on this toolchain and forbidden by this workspace's
     /// `unsafe_code = "forbid"` lint, and mutating real env vars would race
     /// against sibling tests running in parallel besides).
-    fn from_vars(git_commit: Option<String>, machine: Option<String>) -> Self {
+    fn from_vars(
+        git_commit: Option<String>,
+        machine: Option<String>,
+        build: Option<String>,
+    ) -> Self {
         Self {
             git_commit: git_commit.unwrap_or_else(|| "unknown".to_string()),
             machine: machine.unwrap_or_else(|| "unknown".to_string()),
+            build: build
+                .filter(|b| !b.is_empty() && !b.contains(','))
+                .unwrap_or_else(|| "baseline".to_string()),
         }
     }
 }
@@ -48,15 +59,31 @@ mod tests {
 
     #[test]
     fn defaults_to_unknown_when_unset() {
-        let m = RunMeta::from_vars(None, None);
+        let m = RunMeta::from_vars(None, None, None);
         assert_eq!(m.git_commit, "unknown");
         assert_eq!(m.machine, "unknown");
+        assert_eq!(m.build, "baseline");
     }
 
     #[test]
     fn passes_through_when_set() {
-        let m = RunMeta::from_vars(Some("abc123".to_string()), Some("dev-mac".to_string()));
+        let m = RunMeta::from_vars(
+            Some("abc123".to_string()),
+            Some("dev-mac".to_string()),
+            Some("v3".to_string()),
+        );
         assert_eq!(m.git_commit, "abc123");
         assert_eq!(m.machine, "dev-mac");
+        assert_eq!(m.build, "v3");
+    }
+
+    /// A tag that would break the comma-separated CSV (no quoting) or is
+    /// empty falls back to `baseline`.
+    #[test]
+    fn unusable_build_tag_falls_back_to_baseline() {
+        for bad in ["", "a,b"] {
+            let m = RunMeta::from_vars(None, None, Some(bad.to_string()));
+            assert_eq!(m.build, "baseline");
+        }
     }
 }
