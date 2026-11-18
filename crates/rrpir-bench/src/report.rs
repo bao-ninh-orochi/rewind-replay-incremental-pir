@@ -701,11 +701,13 @@ const F1_COLUMNS: &[(&str, &str)] = &[
     ("backend", "backend"),
     ("workload", "workload"),
     ("strategy", "strategy"),
+    ("theta", "θ"),
     ("q", "Q"),
     ("client_total_median_ns", "client total (ns)"),
     ("strategy_median_ns", "maintenance+patch (ns)"),
     ("close_median_ns", "closing move (ns)"),
     ("pin_moves", "pin moves"),
+    ("settled_cells", "settled cells"),
     ("ratio_vs_patch_every_batch", "time ratio"),
     ("op_ratio_vs_patch_every_batch", "op ratio"),
     ("paper_bound_q_plus_1_over_n", "(Q+1)/n bound"),
@@ -719,7 +721,9 @@ const F1_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
-const F1_NOTE: &str = "Ratios are against `patch-every-batch` at the same workload and `Q`. \
+const F1_NOTE: &str = "Ratios are against `patch-every-batch` (prior work written directly: the entries go \
+straight to the patch, no `F`) at the same workload and `Q`; `patch-every-batch-via-f` is the old \
+through-`F` variant. `per-cell-be` is the per-cell rule `BE(θ)`. \
 *time ratio* divides median wall-clock; *op ratio* divides exact multiply-add/addition counts \
 (`maintain+rewind+patch`) -- only the op ratio is in the unit of the paper's `(Q+1)/n` bound \
 (§2.3). The plain columns stop \"until the pin moves\"; the *whole epoch* columns add a closing \

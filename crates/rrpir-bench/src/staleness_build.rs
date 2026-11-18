@@ -224,6 +224,89 @@ pub fn hot_k_cells_batch<R: Rng + ?Sized>(
         .collect()
 }
 
+/// A Zipf popularity law (exponent 1.0) over all `N̂·w` cells of a layout,
+/// for F1's `zipf` workload: rank `r` is drawn with probability `∝ 1/(r+1)`,
+/// and a fixed bijection scatters ranks over the cell id space so the
+/// popular cells are not adjacent.
+#[derive(Clone, Copy, Debug)]
+pub struct ZipfCells {
+    universe: u64,
+    multiplier: u64,
+    cells_per_record: u32,
+}
+
+/// Odd primes tried, in order, until one is coprime to the universe size.
+const SCATTER_PRIMES: [u64; 6] = [
+    1_000_003, 1_000_033, 1_000_037, 1_000_039, 1_000_081, 1_000_099,
+];
+
+impl ZipfCells {
+    /// The law over `layout`'s cells.
+    pub fn new(layout: Layout) -> Self {
+        let universe = u64::from(layout.num_records()) * u64::from(layout.record_cells());
+        let multiplier = SCATTER_PRIMES
+            .iter()
+            .copied()
+            .find(|&m| universe % m != 0)
+            .unwrap_or(1);
+        Self {
+            universe: universe.max(1),
+            multiplier,
+            cells_per_record: layout.record_cells(),
+        }
+    }
+
+    /// Draw one cell as `(record, cell)`. Rank `⌊U^u⌋ − 1` for `u` uniform in
+    /// `[0,1)` has the continuous `1/x` law on `[1, U]` (Zipf, exponent 1).
+    pub fn draw<R: Rng + ?Sized>(&self, rng: &mut R) -> (u32, u32) {
+        let u = f64::from(rng.next_u32()) / (f64::from(u32::MAX) + 1.0);
+        let rank = ((self.universe as f64).powf(u) as u64)
+            .saturating_sub(1)
+            .min(self.universe - 1);
+        let id =
+            (u128::from(rank) * u128::from(self.multiplier) % u128::from(self.universe)) as u64;
+        (
+            (id / u64::from(self.cells_per_record)) as u32,
+            (id % u64::from(self.cells_per_record)) as u32,
+        )
+    }
+}
+
+/// A batch built from `num_ops * k` Zipf-drawn cells (see [`ZipfCells`]):
+/// the cells are grouped by record (a batch has one [`Update`] per record),
+/// and each distinct drawn cell is bumped from `db`'s current value, so
+/// every entry is a real change. Popular cells recur within a batch (they
+/// collapse to one entry) and across batches (they change again and again),
+/// so the entry count is at most `num_ops * k`, never padded.
+pub fn zipf_cells_batch<R: Rng + ?Sized>(
+    db: &Database,
+    plaintext_bits: u32,
+    num_ops: u32,
+    k: u32,
+    zipf: &ZipfCells,
+    rng: &mut R,
+) -> Vec<Update> {
+    let mut by_record: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    for _ in 0..u64::from(num_ops) * u64::from(k) {
+        let (record, cell) = zipf.draw(rng);
+        by_record.entry(record).or_default().insert(cell);
+    }
+    by_record
+        .into_iter()
+        .map(|(record, cells)| {
+            let mut value = db.record(record).to_vec();
+            for cell in cells {
+                value[cell as usize] = bump(value[cell as usize], plaintext_bits);
+            }
+            Update {
+                index: record,
+                value,
+            }
+        })
+        .collect()
+}
+
 /// Build a batch of `num_ops` updates, each rewriting *every* cell of a
 /// distinct record read from `db`'s current state (every cell bumped, so
 /// every one of the `w` cells is a real, guaranteed change).
@@ -409,6 +492,39 @@ mod tests {
                     .count();
                 assert_eq!(changed, 3, "spread={spread:?} op={op:?}");
             }
+        }
+    }
+
+    /// The Zipf law is skewed, seeded, stays in range, and its batches change
+    /// real cells (every op's value differs from the database's).
+    #[test]
+    fn zipf_cells_batch_is_skewed_seeded_and_changes_real_cells() {
+        let (db, layout) = small_db(64, 10, 8);
+        let zipf = ZipfCells::new(layout);
+        let mut a = ChaCha20Rng::seed_from_u64(5);
+        let mut b = ChaCha20Rng::seed_from_u64(5);
+        assert_eq!(
+            zipf_cells_batch(&db, 8, 20, 2, &zipf, &mut a),
+            zipf_cells_batch(&db, 8, 20, 2, &zipf, &mut b)
+        );
+        let mut hits = std::collections::HashMap::new();
+        let mut rng = ChaCha20Rng::seed_from_u64(6);
+        for _ in 0..4_000 {
+            let (r, c) = zipf.draw(&mut rng);
+            assert!(r < 64 && c < 10);
+            *hits.entry((r, c)).or_insert(0u32) += 1;
+        }
+        let top = hits.values().copied().max().unwrap();
+        let median = {
+            let mut v: Vec<u32> = hits.values().copied().collect();
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+        assert!(top > 10 * median, "top {top} median {median}");
+        let batch = zipf_cells_batch(&db, 8, 20, 2, &zipf, &mut rng);
+        assert!(!batch.is_empty());
+        for op in &batch {
+            assert!(db.record(op.index) != op.value.as_slice());
         }
     }
 

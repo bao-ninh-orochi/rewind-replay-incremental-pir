@@ -105,7 +105,7 @@ step_eta() {
     case "$id" in
         n0)     echo "well under a second" ;;
         t1)     echo "about 15 minutes across all 6 paper configs on a 16-vCPU cloud VM (13 min measured on the previous recorded run; simple-20's Setup alone is on the order of 10^12 multiply-adds; the lazy-form columns add a little)" ;;
-        f1)     echo "about an hour for two configs (52 min measured before the extra strategies and the zipf workload; expect roughly 1.5-2x that now)" ;;
+        f1)     echo "about 2 to 2.5 hours for two configs (an estimate: 52 min was measured with 4 strategies, 2 workloads and one precompute pass; now 7 strategies, 3 workloads and a second precompute pass for the direct eager patcher)" ;;
         f2)     echo "a few minutes across all 4 configs (1 min measured)" ;;
         t3)     echo "a few minutes (windows up to W=4096; 2 min measured)" ;;
         t4)     echo "about 5 minutes (4 min measured; the resize run's final rebuild is the most expensive part)" ;;
