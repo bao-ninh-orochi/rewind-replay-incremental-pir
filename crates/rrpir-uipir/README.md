@@ -89,8 +89,15 @@ rewound twice or not at all by mistake
 move the pin (§8.2): `Client::move_pin_by_patch` folds `F` into the hint
 locally (`H ← H + A·F`, no message sent, and repairs any queued precomputed
 query); `Client::move_pin_by_download` adopts a hint downloaded from a
-server running `Server::enable_hint_service`. The [`policy`](crate::policy)
-module implements the break-even (ski-rental) rule that decides when.
+server running `Server::enable_hint_service`. A client may also settle
+*some* cells of `F` (`Client::settle_cells`), keeping the invariant `hint =
+A·(D_now − F)`; it then has no single-version pin (`Client::pin` is `None`).
+The [`policy`](crate::policy) module implements the break-even (ski-rental)
+rule that decides when to move the whole pin; the [`settle`](crate::settle)
+module implements its per-cell form `BE(θ)` (`SettleRule`,
+`Client::finish_counted`), which also returns exact operation counts, and
+`Client::read_current_lazy` is the second, secret-side form of the
+correction.
 
 ## Module map
 
@@ -100,7 +107,8 @@ module implements the break-even (ski-rental) rule that decides when.
 | `batch` | [`Update`](crate::Update) — the UIPIR mutation space |
 | `transcript` | [`Transcript`](crate::Transcript), [`TranscriptBounds`](crate::TranscriptBounds), [`entry_bits`](crate::entry_bits) (Proposition 4.6's `L`) |
 | `codec` | the wire codec, [`encode`](crate::encode)/[`decode`](crate::decode) (`docs/transcript-format.md`) |
-| `staleness` | [`Staleness`](crate::Staleness) — the integer matrix `F` |
+| `staleness` | [`Staleness`](crate::Staleness) — the integer matrix `F`, indexed by residue class; `settle` removes cells |
+| `settle` | [`SettleRule`](crate::SettleRule), [`TouchModel`](crate::TouchModel), [`FinishCounts`](crate::FinishCounts) — the per-cell break-even rule `BE(θ)` |
 | `rewind` | [`rewind`](crate::rewind::rewind)/[`rewind_restricted`](crate::rewind::rewind_restricted) (Lemma 4.1) |
 | `replay` | [`replay`](crate::replay::replay) (Lemma 4.3) |
 | `server` | [`Server`](crate::Server), [`ServerAnswer`](crate::ServerAnswer), [`SetupPublic`](crate::SetupPublic), [`GrowthEvent`](crate::GrowthEvent) |

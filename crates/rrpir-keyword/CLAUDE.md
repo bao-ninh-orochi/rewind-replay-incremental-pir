@@ -94,7 +94,9 @@ lib.rs       crate docs (= README.md via include_str!) + re-exports
   all-empty one** — this is what keeps `d` segments' version counters in
   lockstep by construction; neither `KeywordServer` nor `KeywordClient`
   tracks a version independently of the segments (`KeywordServer::version`
-  and `KeywordClient::version`/`pin`/`reach` all read `segments[0]` — or,
+  and `KeywordClient::version`/`reach` read `segments[0]`, `pin` is
+  `Some` only if every segment agrees (segments may be settled
+  independently with `settle_cells(segment, cells)`) — or,
   for `apply_block`'s return, assert every transcript in one `Block`
   shares the same `version` field, checked by
   `segments_share_version_and_pin`).

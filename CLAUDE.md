@@ -81,15 +81,20 @@ rrpir-uipir/src/
                 entry_bits (Proposition 4.6's L), NetChangeTracker (pub(crate),
                 DBMutation's net-change rule)
   codec.rs      the wire codec (docs/transcript-format.md): encode, decode(bounds)
-  staleness.rs  Staleness (F): support (|supp F|), apply(&Transcript, &bounds)
-                (atomic), record(i), records(), to_cell_deltas(), clear()
+  staleness.rs  Staleness (F, indexed by residue class record mod l): support
+                (|supp F|), apply/apply_observed(&Transcript, &bounds) (atomic),
+                record(i), records(), records_with_residue, settle(cells),
+                to_cell_deltas(), clear(); CellId, Transition
+  settle.rs     SettleRule/TouchModel (BE(theta), N1 R2), FinishCounts,
+                Finished, SettleTracker (pub(crate))
   rewind.rs     rewind, rewind_restricted (both return the multiply-add count)
   replay.rs     replay
   server.rs     Server<S> (params, db, version, pins, optional hint service),
                 ServerAnswer, SetupPublic<S>, GrowthEvent
-  client.rs     Client<S> (params, matrix, hint, pin, version, staleness,
-                prepared queue, hint epoch), HintEpoch, Pending (opaque:
-                query() + index() only)
+  client.rs     Client<S> (params, matrix, hint, pin: Option, version,
+                staleness, prepared queue, hint epoch, optional settle rule),
+                settle_cells, finish_counted, read_current_lazy, HintEpoch,
+                Pending (opaque: query() + index() only)
   policy.rs     PinPolicy, PolicyEvent, PublicStaleness, Decision; Never,
                 BreakEven, EveryBatch, BeforeEachQuery, Periodic; OpCounts
   reader.rs     trait IndexReader (+ impl for Client<S>) -- rrpir-timetravel's
@@ -165,33 +170,52 @@ matrix is **`F`**, never `ΔD`; **`n`** is the LWE dimension; the pin is
 
 ## Invariants that must never break
 
+- **The client's hint is `A·(D_now − F)`.** `F = D_cur − D̄` where `D̄` is the
+  pinned database the hint describes: one version `D_t̄` while only
+  whole-state moves have happened, otherwise each cell at the version of its
+  own last settle (N1 R1). Batches change `F` and `D_now` together, a settle
+  moves cells from `F` into the hint. Tested bit-exactly against
+  `compute_hint(D_now − F)` (`rrpir-uipir/tests/settle.rs`).
 - **`F` is always the exact integer difference, over `Z`.** `F = D_cur −
-  D_t̄` (or, in an archive, a running sum with the same telescoping
+  D̄` (or, in an archive, a running sum with the same telescoping
   property), never reduced mod `p` (Remark 4.2: reducing it would leak
   `p·s·A·K` into the decode as pseudorandom noise). Enforced by
   `Staleness::apply` (`rrpir-uipir`) and `ArchiveIndex::ingest`
   (`rrpir-timetravel`), both `checked_*` and rejecting atomically rather
   than wrapping or silently reducing.
-- **The hint changes only by an explicit pin move.** Only
-  `Client::move_pin_by_patch`/`move_pin_by_download`, or a resize/rebuild's
-  fresh `Client::new`/`KeywordClient::new`, ever write a client's `hint`.
-  No query, no `apply_transcript`/`apply_batch`, and no as-of read touches
-  it. This is the property the whole construction exists to provide (§4).
+- **The hint changes only by a settle or a pin move.** Only
+  `Client::settle_cells` (and `finish_counted`, which calls the same code
+  for the cells a `SettleRule` selects), `Client::move_pin_by_patch` (which
+  settles everything)/`move_pin_by_download`, or a resize/rebuild's fresh
+  `Client::new`/`KeywordClient::new`, ever write a client's `hint`. No
+  query, no `apply_transcript`/`apply_batch`, and no as-of read touches it.
+  This is the property the whole construction exists to provide (§4).
   Every such rewrite also advances the client's `HintEpoch`, which every
-  in-flight `Pending` is checked against (`HintEpochChanged`); a
+  in-flight precomputed `Pending` is checked against (`PreparedQueryStale`/
+  `HintEpochChanged`; a fresh `Pending` survives a same-seed rewrite); a
   replacement must therefore go through `Client::replace` (iipir resize) or
   carry its own epoch (keyword `Rebuild`), never silently swap state.
+- **`pin()` is `Option<u32>`.** `Some(t̄)` iff the hint is `A·D_t̄` for one
+  version. A settle of a proper subset of `F` leaves `None` until a
+  whole-state move (or a settle that empties `F`). Server-side `Rewind`
+  (`answer_rewound`, `track_pin`) needs a version the server can rebuild and
+  cannot know a client's per-cell `F`, so the `*_rewound` finishing paths
+  refuse such a client (`UipirError::NoSingleVersionPin`). Time travel
+  never reads the pin value, only `F` and the archive suffix.
 - **Transcripts are canonical.** Sorted strictly by `(record, cell)`, one
   entry per pair, every `γ` nonzero and in `(−p, p)` — enforced twice,
   independently: by construction (`NetChangeTracker`, server-side) and by
   validation (`Transcript::validate`, `codec::decode`). `Transcript` has no
   public constructor; a value only ever comes from `Server::apply_batch` or
   `codec::decode`.
-- **The restricted-Rewind count never reaches a `PinPolicy`.** A policy
-  observes only `PublicStaleness` (`|supp F|`, `n`, batches since the pin)
-  — never the per-query, index-dependent op count `rewind_restricted`
-  actually paid, which depends on `cols(i)` and would leak which record a
-  query touched.
+- **Index-dependent counters are client-local.** The restricted-Rewind
+  count and the per-residue-class touch counters of the per-cell rule
+  (`SettleRule`, `TouchModel::Restricted`) depend on which indices were
+  queried. They are never sent and never reach a `PinPolicy`: a policy
+  observes only `PublicStaleness` (`|supp F|`, `n`, batches since the last
+  whole-state event), which a rule's settles do not change. A client whose
+  latency a server can observe should use `TouchModel::Full`, whose cost
+  depends only on the public `|supp F|` and the client's own query count.
 - **The target version is a parameter only of the finishing step.** `t`
   appears only in `finish_as_of` (and, through it, `history`) — never in
   `query`/`read_at_pin`, both of which run to completion, and are sent to

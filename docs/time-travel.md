@@ -124,7 +124,7 @@ offers no mutable access to the inner client (there is no `inner_mut()`;
 `inner()` is read-only). The operations a caller needs on it — drawing
 queries, moving the pin, and, for an incremental client, applying a
 resize/growth event, none of which change `version()` — are the wrapper's
-own methods (`query`, `prepare`, `move_pin_by_patch`,
+own methods (`query`, `prepare`, `settle_cells`, `move_pin_by_patch`,
 `move_pin_by_download`, `apply_layout_event`), backed by the
 `rrpir_uipir::IndexClient` trait whose contract is that none of them
 changes `version()`. A hand-written `IndexClient` that broke that contract
@@ -325,8 +325,10 @@ constant. For a target `t < t̄`, `Replay` moves the record *backward*.
 
 **Enforced by**: nothing in `rrpir-timetravel` reads the pin except
 through `IndexReader::staleness`/`read_at_pin`, both of which already
-reflect wherever the pin currently is — a pin move is entirely the inner
-client's own affair (`TimeTravelClient::move_pin_by_patch`/`move_pin_by_download`).
+reflect wherever the pin currently is — a pin move, or a settle of any
+subset of `F` (after which there may be no single-version pin at all), is
+entirely the inner client's own affair
+(`TimeTravelClient::{settle_cells, move_pin_by_patch, move_pin_by_download}`).
 
 **Tested by**: `tests/pin_moves.rs::moved_pin_reads_backward` (both ways
 of moving the pin — patch and download — then an as-of query for several

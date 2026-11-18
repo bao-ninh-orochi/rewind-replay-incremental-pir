@@ -18,15 +18,22 @@ src/
                 entry_bits (Proposition 4.6's L), NetChangeTracker (pub(crate),
                 DBMutation's net-change rule)
   codec.rs      the wire codec (docs/transcript-format.md): encode, decode(bounds)
-  staleness.rs  Staleness (F): HashMap<record, Vec<(cell, i32)>> sorted by cell,
-                support (|supp F|), apply(&Transcript, &bounds) (atomic),
-                record(i), records(), to_cell_deltas(), clear()
+  staleness.rs  Staleness (F): one HashMap<record, Vec<(cell, i32)>> (sorted by
+                cell) per residue class (record mod l), support (|supp F|),
+                apply/apply_observed(&Transcript, &bounds) (atomic), record(i),
+                records(), records_with_residue(l, r), settle(&[CellId]) ->
+                Vec<CellDelta>, to_cell_deltas(), clear(); CellId, Transition
+  settle.rs     SettleRule { theta, touch: TouchModel::{Full, Restricted} },
+                FinishCounts, Finished, SettleTracker (pub(crate)): BE(theta)
+                with an arrival-ordered queue + touch counter per group
   rewind.rs     rewind, rewind_restricted (both return the multiply-add count)
   replay.rs     replay
   server.rs     Server<S> (params, db, version, pins, optional hint service),
                 ServerAnswer, SetupPublic<S>, GrowthEvent
-  client.rs     Client<S> (params, matrix, hint, pin, version, staleness,
-                prepared queue, hint epoch), HintEpoch, Pending (opaque:
+  client.rs     Client<S> (params, matrix, hint, pin: Option<u32>, version,
+                staleness, prepared queue, hint epoch, optional settle rule),
+                settle_cells, move_pin_by_*, finish/finish_counted,
+                read_current_lazy(_counted), HintEpoch, Pending (opaque:
                 query() + index() only)
   policy.rs     PinPolicy, PolicyEvent, PublicStaleness, Decision; Never,
                 BreakEven, EveryBatch, BeforeEachQuery, Periodic; OpCounts
@@ -37,13 +44,36 @@ src/
 
 ## Invariants to keep
 
-- **The hint changes only through an explicit pin move.** No method other
-  than `Client::move_pin_by_patch`/`move_pin_by_download` writes
-  `Client`'s `hint` field; `apply_transcript` only touches `staleness` and
-  `version`. This is the property the whole construction exists to provide.
+- **The hint changes only through a settle or a pin move.** No method other
+  than `Client::settle_cells` (also reached from `finish_counted`),
+  `move_pin_by_patch` (= settle everything) and `move_pin_by_download`
+  writes `Client`'s `hint` field; `apply_transcript` only touches
+  `staleness`, `version` and the rule's bookkeeping. The invariant is `hint
+  = A·(D_now − F)`, tested bit-exactly after random interleavings of
+  batches, queries, partial and whole settles. This is the property the
+  whole construction exists to provide.
+- **`pin()` is an `Option`.** After a settle of a proper subset of `F` the
+  hint is `A·D̄` for a `D̄` that is no version of the database: `pin()` is
+  `None`, `batches_since_pin` counts from the last whole-state event (an
+  `anchor` version), and `read_at_pin_rewound`/`finish_rewound` return
+  `NoSingleVersionPin` (the server cannot know the client's per-cell `F`).
+  `Server::answer_rewound` keeps its `pin: u32` argument; a partially
+  settled client has none to give it.
+- **A settle repairs everything tied to the old hint.** Queued prepared
+  pairs are repaired (`repair_prepared`, `sA[row]` read directly), the
+  epoch generation is bumped (in-flight prepared `Pending`s are rejected,
+  fresh ones survive), and `finish_counted` additionally repairs the pair
+  in hand (`repair_prepared_state`) and re-stamps it.
+- **Rule state is client-local and never reaches a policy.** The per-cell
+  rule's counters (`SettleTracker`) depend on queried indices in the
+  restricted model; `public_staleness()` is unaffected by them.
+- **`Staleness` is indexed by `record mod l`** (`with_residue_classes`,
+  which every `Client` uses) so `rewind_restricted` costs `O(|F ∩ cols(i)|)`;
+  a `Staleness::new()` (one class) behaves identically, only slower.
 - **A `Pending` is bound to the hint epoch it was issued under.**
   `Client` carries a `HintEpoch` (matrix seed + monotone `generation`),
-  bumped by `move_pin_by_patch`/`move_pin_by_download` and continued by
+  bumped by `settle_cells` (when it settled something),
+  `move_pin_by_patch`/`move_pin_by_download` and continued by
   `Client::replace` (a whole-deployment replacement, e.g. `rrpir-iipir`'s
   rebuild resize); `grow_rows` and `apply_transcript` never touch it, as
   they never touch the hint. `check_pending` runs first in every finishing

@@ -82,10 +82,13 @@ secret — so either side can run it (§4.5):
 
 ## The hint never changes
 
-Every method in `Client` except the two pin-move methods
-(`move_pin_by_patch`, `move_pin_by_download`) leaves `hint` untouched.
-`apply_transcript` (`StalenessUpdate`) only ever writes `staleness` and
-`version`. This is checkable structurally (grep the one crate for
+Every method in `Client` except the settle and pin-move methods
+(`settle_cells`, `finish_counted` under a `SettleRule`, `move_pin_by_patch`,
+`move_pin_by_download`) leaves `hint` untouched. The invariant they keep is
+`hint = A·(D_now − F)`; settling a proper subset of `F` leaves a hint that is
+no version of the database (`pin()` is `None`).
+`apply_transcript` (`StalenessUpdate`) only ever writes `staleness`,
+`version` and the settle rule's client-local bookkeeping. This is checkable structurally (grep the one crate for
 assignments to the `hint` field) and is exactly what §4 buys over prior
 work's patch-every-batch schemes: the hint — and any FrodoPIR-style
 precomputed query pair derived from it — survives arbitrarily many batches

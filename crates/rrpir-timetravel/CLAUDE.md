@@ -47,13 +47,20 @@ src/
   This is what makes retention independent of the pin:
   `ArchiveIndex::suffix(record, t)` only ever requires `base() <= t <=
   latest()`, with no constraint relating `t` to the pin `t̄` at all.
+- **A settle (any subset) changes no as-of value.** `D_t[i] = D̄[i] + F[i] −
+  F_{t→k}[i]`: `D̄` is whatever the hint describes (no single version after a
+  partial settle, `IndexReader::pin()` is `None`), `F` is the live staleness
+  the settle shrinks in step with `D̄`, and the archive is not touched by
+  settles. The numeric pin is never read here (tests:
+  `tests/partial_settle.rs`, over the plain and incremental constructions,
+  at every version of the window).
 - **`index.latest() == inner.version()` always**, outside the one method
   that changes either (`TimeTravelClient::apply_transcript`). Both
   `TimeTravelClient::new` and `::join` establish this at construction, and
   no path changes `inner`'s version or the index's `latest` any other way:
   **there is no `inner_mut()`**. `inner()` is read-only, and the
   operations a caller needs on the wrapped client are `TimeTravelClient`'s
-  own methods (`query`, `prepare`, `move_pin_by_patch`,
+  own methods (`query`, `prepare`, `settle_cells`, `move_pin_by_patch`,
   `move_pin_by_download`, `apply_layout_event`), each backed by the
   `rrpir_uipir::IndexClient` trait, whose contract is that none of them
   changes `version()`. Handing out `&mut C` is what let a caller call the

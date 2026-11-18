@@ -120,7 +120,8 @@ dimension; the pin is `t̄` (`pin` in code); `p` is the plaintext modulus;
 | batch `B`, mutation space `M` | `rrpir_uipir::Update` (UIPIR); `rrpir_iipir::IncOp` (IIPIR: `Insert`/`InsertAt`/`Update`/`Delete`) |
 | `trans`, entries `(j,κ,γ)`; `DBMutation` | `rrpir_uipir::Transcript` + `codec::{encode, decode}`; `Server::apply_batch` |
 | `stale = F` over `Z`; `StalenessUpdate` | `rrpir_uipir::Staleness`; `Client::apply_transcript` |
-| pin `t̄`; moving the pin (§8.2) | `Client::pin`, `Client::{move_pin_by_patch, move_pin_by_download}` |
+| pin `t̄`; moving the pin (§8.2) | `Client::pin` (`Option`), `Client::{move_pin_by_patch, move_pin_by_download}` |
+| settling some cells of `F`; per-cell break-even `BE(θ)`; lazy correction (N1) | `Client::{settle_cells, finish_counted, read_current_lazy}`, `rrpir_uipir::settle::{SettleRule, TouchModel, FinishCounts}`, `rrpir_lwe::recover_lazy` |
 | the break-even (ski-rental) rule and comparison strategies (§8.2) | `rrpir_uipir::policy::{PinPolicy, BreakEven, Never, EveryBatch, BeforeEachQuery, Periodic}` — exactly these five |
 | IIPIR: `⊥` = all-zero record, valid batches | `rrpir_iipir::{IncServer, IncClient}` |
 | resizing, growth without a new hint | `IncServer::apply` (`ResizeMode::{Rebuild, AppendRows}`) |

@@ -94,7 +94,7 @@ assert_eq!(after, vec![55, 66]);
 | `error` | [`TtError`](crate::TtError) |
 | `archive` | [`VersionArchive`](crate::VersionArchive) — the server's transcript log, with retention |
 | `index` | [`ArchiveIndex`](crate::ArchiveIndex) — the client's running-sum index (Eq. (4)) |
-| `client` | [`TimeTravelClient`](crate::TimeTravelClient)`<C: IndexReader>` — `finish_as_of`, `finish_current`, `history` (and `*_rewound` twins for answers the server already rewound), `join`, `prune_before`, `reach`; for `C: IndexClient` also `query`, `prepare`, `move_pin_by_patch`/`move_pin_by_download`, `apply_layout_event` (there is no `inner_mut`) |
+| `client` | [`TimeTravelClient`](crate::TimeTravelClient)`<C: IndexReader>` — `finish_as_of`, `finish_current`, `history` (and `*_rewound` twins for answers the server already rewound), `join`, `prune_before`, `reach`; for `C: IndexClient` also `query`, `prepare`, `settle_cells`, `move_pin_by_patch`/`move_pin_by_download`, `apply_layout_event` (there is no `inner_mut`) |
 
 ## Status
 
