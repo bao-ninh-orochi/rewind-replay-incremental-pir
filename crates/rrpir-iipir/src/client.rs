@@ -149,6 +149,22 @@ impl<S: LweScheme> IncClient<S> {
         Ok(crate::decode_bottom(v))
     }
 
+    /// Like [`IncClient::finish`], but for an answer the server already
+    /// rewound ([`crate::IncServer::answer_rewound`]): `Recover + Replay`
+    /// only, then the `⊥` decode.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::finish_rewound`].
+    pub fn finish_rewound(
+        &self,
+        p: &Pending,
+        a: &ServerAnswer,
+    ) -> Result<Option<Vec<u32>>, IipirError> {
+        let v = self.inner.finish_rewound(p, a)?;
+        Ok(crate::decode_bottom(v))
+    }
+
     /// The underlying UIPIR client, read-only.
     pub fn inner(&self) -> &Client<S> {
         &self.inner
@@ -244,6 +260,14 @@ impl<S: LweScheme> IndexReader for IncClient<S> {
         a: &ServerAnswer,
     ) -> Result<(u32, Vec<u32>), UipirError> {
         IndexReader::read_at_pin(&self.inner, p, a)
+    }
+
+    fn read_at_pin_rewound(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError> {
+        IndexReader::read_at_pin_rewound(&self.inner, p, a)
     }
 
     fn decode(&self, raw: Vec<u32>) -> Self::Record {

@@ -376,6 +376,21 @@ impl<S: LweScheme> Client<S> {
         }
     }
 
+    /// [`UipirError::RewindPlacementMismatch`] unless `a` carries exactly
+    /// the rewind marker the calling method needs: `None` when the client
+    /// rewinds (`server_rewound == false`), the client's own pin when the
+    /// server already did.
+    fn check_placement(&self, a: &ServerAnswer, server_rewound: bool) -> Result<(), UipirError> {
+        let expected = server_rewound.then_some(self.pin);
+        if a.rewound_to != expected {
+            return Err(UipirError::RewindPlacementMismatch {
+                expected,
+                got: a.rewound_to,
+            });
+        }
+        Ok(())
+    }
+
     /// `Rewind` (restricted to `cols(index)`) `+ Recover`: `D_{t̄}[i]`,
     /// the record as of the pin — the intermediate value Fig. 3(a)
     /// labels "records: `D_{t̄}[i]`". Time travel ([`crate::IndexReader`])
@@ -386,14 +401,19 @@ impl<S: LweScheme> Client<S> {
     ///
     /// [`UipirError::PreparedQueryStale`] if `p` is a precomputed pair
     /// issued before the client's most recent pin move (see [`Pending`]);
+    /// [`UipirError::HintEpochChanged`] if the client's hint or deployment
+    /// was replaced since `p` was issued (see [`HintEpoch`]);
     /// [`UipirError::VersionMismatch`] if `a.version != self.version()`;
     /// [`UipirError::LengthMismatch`] if `a`'s answer is not `ω` cells, or
     /// `p`'s query no longer matches this client's layout (e.g. a row
-    /// growth between `query` and `finish`); otherwise any
+    /// growth between `query` and `finish`);
+    /// [`UipirError::RewindPlacementMismatch`] if `a` was already rewound
+    /// by the server (use [`Client::read_at_pin_rewound`]); otherwise any
     /// [`rrpir_lwe::recover`]/`recover_prepared` error.
     pub fn read_at_pin(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
         self.check_pending(p)?;
         self.check_answer(a)?;
+        self.check_placement(a, false)?;
         let mut ans = a.answer.clone();
         let layout = self.params.layout();
         rewind_restricted(
@@ -404,6 +424,30 @@ impl<S: LweScheme> Client<S> {
             p.index,
         )?;
         self.recover_pending(p, &ans)
+    }
+
+    /// `Recover` alone, for an answer the *server* already rewound to this
+    /// client's pin ([`crate::server::Server::answer_rewound`]): `D_{t̄}[i]`
+    /// exactly as [`Client::read_at_pin`] returns it, with no client-side
+    /// `Rewind` (§4.5, server-side placement). This is the as-of
+    /// counterpart of [`Client::finish_rewound`]: time travel
+    /// ([`crate::IndexReader::read_at_pin_rewound`]) stops here and runs its
+    /// own bounded `Replay`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::read_at_pin`], except that
+    /// [`UipirError::RewindPlacementMismatch`] is raised when `a` was *not*
+    /// rewound by the server to exactly this client's pin.
+    pub fn read_at_pin_rewound(
+        &self,
+        p: &Pending,
+        a: &ServerAnswer,
+    ) -> Result<Vec<u32>, UipirError> {
+        self.check_pending(p)?;
+        self.check_answer(a)?;
+        self.check_placement(a, true)?;
+        self.recover_pending(p, &a.answer)
     }
 
     /// The full online phase, client-side `Rewind`: `Rewind + Recover +
@@ -428,11 +472,9 @@ impl<S: LweScheme> Client<S> {
     ///
     /// # Errors
     ///
-    /// As [`Client::read_at_pin`].
+    /// As [`Client::read_at_pin_rewound`].
     pub fn finish_rewound(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
-        self.check_pending(p)?;
-        self.check_answer(a)?;
-        let v = self.recover_pending(p, &a.answer)?;
+        let v = self.read_at_pin_rewound(p, a)?;
         Ok(replay(
             &v,
             self.staleness.record(p.index),

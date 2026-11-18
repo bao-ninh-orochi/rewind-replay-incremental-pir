@@ -79,6 +79,14 @@ use rrpir_uipir::{
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
+/// Where an answer's `Rewind` was run: by the client (a plain
+/// `Server::answer`) or already by the server (`Server::answer_rewound`).
+#[derive(Clone, Copy)]
+enum Rewind {
+    Client,
+    Server,
+}
+
 /// A time-travel index PIR client (paper §6): pairs any updatable- or
 /// incremental-index-PIR client `C` (via [`IndexReader`]) with a
 /// client-side [`ArchiveIndex`], and answers as-of queries, history, and
@@ -210,10 +218,68 @@ impl<C: IndexReader> TimeTravelClient<C> {
         self.index.base()..=self.index.latest()
     }
 
+    /// The first half of every finishing method: `Rewind + Recover` to the
+    /// pin, with the `Rewind` run where `placement` says it was.
+    fn read_pin(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+        placement: Rewind,
+    ) -> Result<(u32, Vec<u32>), TtError> {
+        self.check_in_step()?;
+        Ok(match placement {
+            Rewind::Client => self.inner.read_at_pin(p, a)?,
+            Rewind::Server => self.inner.read_at_pin_rewound(p, a)?,
+        })
+    }
+
+    fn finish_as_of_with(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+        t: u32,
+        placement: Rewind,
+    ) -> Result<C::Record, TtError> {
+        let (record, v) = self.read_pin(p, a, placement)?;
+        let out = self.value_at(record, t, &v)?;
+        Ok(self.inner.decode(out))
+    }
+
+    fn history_with(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+        placement: Rewind,
+    ) -> Result<Vec<(u32, C::Record)>, TtError> {
+        let (record, v) = self.read_pin(p, a, placement)?;
+        let floor = self.index.base();
+        let mut versions: Vec<u32> = self
+            .index
+            .change_versions(record)
+            .into_iter()
+            .filter(|&ver| ver > floor)
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+
+        let mut out = Vec::with_capacity(versions.len() + 1);
+        let at_floor = self.value_at(record, floor, &v)?;
+        out.push((floor, self.inner.decode(at_floor)));
+        for ver in versions {
+            let value = self.value_at(record, ver, &v)?;
+            out.push((ver, self.inner.decode(value)));
+        }
+        Ok(out)
+    }
+
     /// `D_cur[i]` for the record `p`/`a` were queried and answered for —
     /// equivalent to `finish_as_of(p, a, inner.version())`, provided so a
     /// caller driving only the [`IndexReader`] surface never needs a
     /// second, concrete-typed "finish" path for the non-as-of case.
+    ///
+    /// `a` must be a plain answer the *client* still rewinds
+    /// ([`rrpir_uipir::Server::answer`]); for one the server already
+    /// rewound use [`TimeTravelClient::finish_current_rewound`].
     ///
     /// # Errors
     ///
@@ -229,6 +295,10 @@ impl<C: IndexReader> TimeTravelClient<C> {
     /// already fixed before `t` is ever named, so nothing sent to (or
     /// received from) the server can depend on it.
     ///
+    /// `a` must be a plain answer the *client* still rewinds; for one the
+    /// server already rewound use [`TimeTravelClient::finish_as_of_rewound`]
+    /// (passing the wrong kind is a typed error, never a wrong value).
+    ///
     /// # Errors
     ///
     /// Any [`IndexReader::read_at_pin`] error, or
@@ -240,10 +310,45 @@ impl<C: IndexReader> TimeTravelClient<C> {
         a: &ServerAnswer,
         t: u32,
     ) -> Result<C::Record, TtError> {
-        self.check_in_step()?;
-        let (record, v) = self.inner.read_at_pin(p, a)?;
-        let out = self.value_at(record, t, &v)?;
-        Ok(self.inner.decode(out))
+        self.finish_as_of_with(p, a, t, Rewind::Client)
+    }
+
+    /// [`TimeTravelClient::finish_current`] for an answer the *server*
+    /// already rewound to this client's pin (`Server::answer_rewound`,
+    /// §4.5 server-side placement): `Recover` then `Replay` to the current
+    /// version, with no client-side `Rewind`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`IndexReader::read_at_pin_rewound`] error, notably
+    /// [`UipirError::RewindPlacementMismatch`] (wrapped in
+    /// [`TtError::Uipir`]) for an answer that was not rewound by the server
+    /// to exactly this client's pin.
+    pub fn finish_current_rewound(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+    ) -> Result<C::Record, TtError> {
+        self.finish_as_of_rewound(p, a, self.inner.version())
+    }
+
+    /// [`TimeTravelClient::finish_as_of`] for an answer the *server*
+    /// already rewound to this client's pin. The server learns the pin (and
+    /// keeps `F` for it); `t` is still named only here, after the answer
+    /// arrived, so it never reaches the server.
+    ///
+    /// # Errors
+    ///
+    /// As [`TimeTravelClient::finish_current_rewound`], plus
+    /// [`TtError::VersionOutOfReach`] if `t` is outside
+    /// [`TimeTravelClient::reach`].
+    pub fn finish_as_of_rewound(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+        t: u32,
+    ) -> Result<C::Record, TtError> {
+        self.finish_as_of_with(p, a, t, Rewind::Server)
     }
 
     /// Step 4 of the as-of query (paper Fig. 5) alone: move `record`'s
@@ -311,6 +416,9 @@ impl<C: IndexReader> TimeTravelClient<C> {
     /// later version in the reach where one of its cells changed —
     /// constant in between.
     ///
+    /// `a` must be a plain answer the *client* rewinds; see
+    /// [`TimeTravelClient::history_rewound`] for a server-rewound one.
+    ///
     /// # Errors
     ///
     /// Any [`IndexReader::read_at_pin`] error.
@@ -319,26 +427,21 @@ impl<C: IndexReader> TimeTravelClient<C> {
         p: &C::Pending,
         a: &ServerAnswer,
     ) -> Result<Vec<(u32, C::Record)>, TtError> {
-        self.check_in_step()?;
-        let (record, v) = self.inner.read_at_pin(p, a)?;
-        let floor = self.index.base();
-        let mut versions: Vec<u32> = self
-            .index
-            .change_versions(record)
-            .into_iter()
-            .filter(|&ver| ver > floor)
-            .collect();
-        versions.sort_unstable();
-        versions.dedup();
+        self.history_with(p, a, Rewind::Client)
+    }
 
-        let mut out = Vec::with_capacity(versions.len() + 1);
-        let at_floor = self.value_at(record, floor, &v)?;
-        out.push((floor, self.inner.decode(at_floor)));
-        for ver in versions {
-            let value = self.value_at(record, ver, &v)?;
-            out.push((ver, self.inner.decode(value)));
-        }
-        Ok(out)
+    /// [`TimeTravelClient::history`] for an answer the *server* already
+    /// rewound to this client's pin.
+    ///
+    /// # Errors
+    ///
+    /// Any [`IndexReader::read_at_pin_rewound`] error.
+    pub fn history_rewound(
+        &self,
+        p: &C::Pending,
+        a: &ServerAnswer,
+    ) -> Result<Vec<(u32, C::Record)>, TtError> {
+        self.history_with(p, a, Rewind::Server)
     }
 
     /// Advance the retention floor to `floor` (§6.3): forgets archive
@@ -540,6 +643,13 @@ mod tests {
             a: &ServerAnswer,
         ) -> Result<(u32, Vec<u32>), UipirError> {
             IndexReader::read_at_pin(&self.client, p, a)
+        }
+        fn read_at_pin_rewound(
+            &self,
+            p: &Self::Pending,
+            a: &ServerAnswer,
+        ) -> Result<(u32, Vec<u32>), UipirError> {
+            IndexReader::read_at_pin_rewound(&self.client, p, a)
         }
         fn decode(&self, raw: Vec<u32>) -> Vec<u32> {
             raw

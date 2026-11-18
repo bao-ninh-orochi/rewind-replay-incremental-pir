@@ -868,3 +868,69 @@ fn history_over_iipir_includes_bottom_intervals() {
         "history must include a bottom interval for the delete-to-reinsert gap"
     );
 }
+
+/// Server-side `Rewind` through the IIPIR (`IncServer::track_pin` /
+/// `answer_rewound`): `finish_as_of_rewound` / `finish_current_rewound` /
+/// `history_rewound` read `⊥` and live values correctly at every version,
+/// agreeing with the client-rewind path; the wrong placement is rejected.
+#[test]
+fn server_rewound_as_of_over_iipir_decodes_bottom_at_every_version() {
+    const CAPACITY: u32 = 4;
+    const RECORD_CELLS: u32 = 2;
+    const PLAINTEXT_BITS: u32 = 8;
+    const LWE_DIM: u32 = 32;
+
+    let initial: Vec<Option<Vec<u32>>> = vec![Some(vec![5, 5]), None, Some(vec![6, 6]), None];
+    let mut oracle = Oracle::new(initial.clone());
+    let (mut server, public) = deploy_iipir::<Frodo>(
+        LWE_DIM,
+        CAPACITY,
+        RECORD_CELLS,
+        PLAINTEXT_BITS,
+        &initial,
+        ResizeMode::Rebuild,
+        None,
+        [91u8; 32],
+    );
+    let mut tt = TimeTravelClient::new(IncClient::<Frodo>::new(&public, 0));
+    server.track_pin(0).unwrap();
+    let mut rng = ChaCha20Rng::from_seed([92u8; 32]);
+
+    for batch in [
+        vec![IncOp::Delete { slot: 0 }],
+        vec![IncOp::Insert { value: vec![9, 9] }], // fills slot 0 again
+        vec![IncOp::Update {
+            slot: 2,
+            value: vec![1, 2],
+        }],
+    ] {
+        oracle.apply_batch(&batch);
+        let outcome = server.apply(&batch, &mut rng).unwrap();
+        apply_outcome(&mut tt, &outcome);
+    }
+
+    for slot in [0u32, 1, 2] {
+        let pending = tt.query(slot, &mut rng).unwrap();
+        let rewound = server.answer_rewound(pending.query(), 0).unwrap();
+        let plain = server.answer(pending.query()).unwrap();
+        for t in tt.reach() {
+            assert_eq!(
+                tt.finish_as_of_rewound(&pending, &rewound, t).unwrap(),
+                oracle.at(t, slot),
+                "slot={slot} t={t}"
+            );
+        }
+        assert_eq!(
+            tt.finish_current_rewound(&pending, &rewound).unwrap(),
+            oracle.at(oracle.version(), slot)
+        );
+        assert_eq!(
+            tt.history_rewound(&pending, &rewound).unwrap(),
+            tt.history(&pending, &plain).unwrap(),
+            "slot={slot}"
+        );
+        // Wrong placement is a typed error on this reader too.
+        assert!(tt.finish_current(&pending, &rewound).is_err());
+        assert!(tt.finish_current_rewound(&pending, &plain).is_err());
+    }
+}

@@ -70,7 +70,12 @@ secret — so either side can run it (§4.5):
   will decode) using the `Staleness` it has tracked for that pin since.
   This moves the multiply-adds to the server but the server now learns —
   and stores — the pin. `Client::finish_rewound` then only needs
-  `Recover`+`Replay`. Both paths are proved to agree
+  `Recover`+`Replay` (and `Client::read_at_pin_rewound` / `IndexReader::read_at_pin_rewound`
+  stop at `Recover`, for the time-travel layer). The answer carries
+  `ServerAnswer::rewound_to`, and every finishing method requires the
+  marker its placement implies (`UipirError::RewindPlacementMismatch`
+  otherwise), so a server-rewound answer can never be rewound a second time
+  or read as if it were at `cur`. Both paths are proved to agree
   (`tests/placement.rs::server_side_rewind_equals_client_side`), and the
   plain query path structurally never carries the pin
   (`pin_leaks_only_via_server_side`).
@@ -94,7 +99,7 @@ with no maintenance beyond folding transcripts into `F`.
 | A transcript over the wire | `codec::decode` (magic, canonical varints, range checks, trailing bytes) | A malformed byte stream could desync a client's `F` from reality |
 | A transcript handed in directly | `Transcript::validate` (same rules as `decode`, stated once) | A hand-built `Transcript` bypassing the wire could violate canonicity |
 | A transcript applied out of order | `Client::apply_transcript`'s version check | `F` could silently skip a batch |
-| A `ServerAnswer` | `Client::finish`/`read_at_pin`/`finish_rewound` check version and length before `rewind`/`recover` run | `rewind` indexing into a wrong-length answer would panic instead of erroring |
+| A `ServerAnswer` | `Client::finish`/`read_at_pin`/`finish_rewound`/`read_at_pin_rewound` check version, length and `rewound_to` before `rewind`/`recover` run | `rewind` indexing into a wrong-length answer would panic instead of erroring |
 | A query's length at the server | delegated to `rrpir_lwe::answer`'s own check | — |
 | Growth to fewer rows | `Server`/`Client::grow_rows` reject a shrink | `rrpir_lwe::Layout`'s row/col formulas would silently address the wrong cells |
 

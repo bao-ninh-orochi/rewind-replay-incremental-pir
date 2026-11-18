@@ -17,7 +17,8 @@ src/
              (Resize/Grow: the non-batch items), MutationOutcome<S>,
              IncServer<S> (inner: rrpir_uipir::Server<S>, free: BTreeSet<u32>,
              mode, budget) -- setup, apply (dry run + resize + translate +
-             apply), answer, capacity/live/version/params, rebuild/append_rows
+             apply), answer, track_pin/untrack_pin/answer_rewound (forward;
+             a Rebuild drops tracked pins), capacity/live/version/params, rebuild/append_rows
              (private), least_doubling, check_budget (free functions)
   client.rs  IncClient<S> (inner: rrpir_uipir::Client<S>) -- new, apply
              (StreamItem), apply_layout (LayoutEvent), query, finish (decodes

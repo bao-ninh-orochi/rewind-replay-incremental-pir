@@ -24,7 +24,8 @@ src/
              (StalenessUpdate's archive-side twin), suffix (Eq. (4)),
              change_versions, prune_before, points/memory_bytes
   client.rs  TimeTravelClient<C: IndexReader> -- new, join, apply_transcript,
-             finish_current, finish_as_of, history, prune_before, reach;
+             finish_current, finish_as_of, history (+ _rewound twins for
+             server-rewound answers), prune_before, reach;
              for C: IndexClient also query, prepare, move_pin_by_*,
              apply_layout_event
   lib.rs     crate docs (= README.md via include_str!) + re-exports
@@ -115,6 +116,13 @@ src/
   growth), and ingests each transcript through `ArchiveIndex::ingest`'s
   own validation. It never asks `inner` to decode anything to check the
   archive — a newly joining client cannot yet trust that.
+- **Server-rewound answers have their own finishing methods.**
+  `finish_current`/`finish_as_of`/`history` take a plain answer the client
+  rewinds (`IndexReader::read_at_pin`); `finish_current_rewound`/
+  `finish_as_of_rewound`/`history_rewound` take one the server already
+  rewound (`IndexReader::read_at_pin_rewound`, `Recover` only). Both halves
+  share `value_at` for the bounded `Replay`; `ServerAnswer::rewound_to` makes
+  using the wrong one a typed error (tests: `tests/server_rewind.rs`).
 - **The target version `t` is a parameter only of `finish_as_of`** (and,
   through it, `finish_current`/`history`) — never of `query`/`read_at_pin`,
   which run to completion before `t` is ever named (test:

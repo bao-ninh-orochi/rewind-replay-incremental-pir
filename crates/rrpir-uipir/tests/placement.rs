@@ -9,7 +9,7 @@ use common::random_records;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rrpir_lwe::Frodo;
-use rrpir_uipir::{Client, Update};
+use rrpir_uipir::{Client, UipirError, Update};
 
 const NUM_RECORDS: u32 = 8;
 const RECORD_CELLS: u32 = 3;
@@ -101,4 +101,71 @@ fn pin_leaks_only_via_server_side() {
             "target={target}: the query must not depend on the client's pin"
         );
     }
+}
+
+/// `read_at_pin_rewound` is `read_at_pin`'s server-side twin: both return
+/// `D_{t̄}[i]`, and `finish_rewound` is exactly that plus `Replay`. Mixing
+/// the placements -- rewinding twice, not at all, or to the wrong pin -- is
+/// a typed error in every method, never a wrong record.
+#[test]
+fn read_at_pin_rewound_matches_read_at_pin_and_misuse_is_rejected() {
+    let (mut server, public) = common::deploy::<Frodo>(
+        NUM_RECORDS,
+        RECORD_CELLS,
+        48,
+        PLAINTEXT_BITS,
+        &random_records(NUM_RECORDS * RECORD_CELLS, PLAINTEXT_BITS, 0xBEEF),
+        [10u8; 32],
+    );
+    let mut client = Client::<Frodo>::new(&public, 0);
+    server.track_pin(0).unwrap();
+    for (index, value) in [(2u32, vec![1u32, 2, 3]), (2, vec![4, 5, 6])] {
+        let trans = server.apply_batch(&[Update { index, value }]).unwrap();
+        client.apply_transcript(&trans).unwrap();
+    }
+
+    let mut rng = ChaCha20Rng::from_seed([22u8; 32]);
+    let pending = client.query(2, &mut rng).unwrap();
+    let plain = server.answer(pending.query()).unwrap();
+    let rewound = server.answer_rewound(pending.query(), 0).unwrap();
+    assert_eq!(plain.rewound_to, None);
+    assert_eq!(rewound.rewound_to, Some(0));
+
+    assert_eq!(
+        client.read_at_pin_rewound(&pending, &rewound).unwrap(),
+        client.read_at_pin(&pending, &plain).unwrap(),
+        "both placements recover D_pin[i]"
+    );
+
+    let double = UipirError::RewindPlacementMismatch {
+        expected: None,
+        got: Some(0),
+    };
+    assert_eq!(client.read_at_pin(&pending, &rewound).unwrap_err(), double);
+    assert_eq!(client.finish(&pending, &rewound).unwrap_err(), double);
+    let missing = UipirError::RewindPlacementMismatch {
+        expected: Some(0),
+        got: None,
+    };
+    assert_eq!(
+        client.read_at_pin_rewound(&pending, &plain).unwrap_err(),
+        missing
+    );
+    assert_eq!(
+        client.finish_rewound(&pending, &plain).unwrap_err(),
+        missing
+    );
+
+    // After a pin move, an answer the server rewound to the *old* pin is
+    // not at the client's pin.
+    client.move_pin_by_patch().unwrap();
+    let pending = client.query(2, &mut rng).unwrap();
+    let stale_pin = server.answer_rewound(pending.query(), 0).unwrap();
+    assert_eq!(
+        client.finish_rewound(&pending, &stale_pin).unwrap_err(),
+        UipirError::RewindPlacementMismatch {
+            expected: Some(2),
+            got: Some(0),
+        }
+    );
 }

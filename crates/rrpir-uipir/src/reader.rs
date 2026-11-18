@@ -90,6 +90,20 @@ pub trait IndexReader {
         a: &ServerAnswer,
     ) -> Result<(u32, Vec<u32>), UipirError>;
 
+    /// As [`IndexReader::read_at_pin`], for an answer the *server* already
+    /// rewound to this client's pin ([`crate::Server::answer_rewound`]):
+    /// `Recover` only, no client-side `Rewind`. Returns the same
+    /// `(index, D_{t̄}[i])`, so a time-travel client can run its bounded
+    /// `Replay` from either placement. Implementations must reject an
+    /// answer whose [`ServerAnswer::rewound_to`] is not `Some(self.pin())`
+    /// ([`UipirError::RewindPlacementMismatch`]), and
+    /// [`IndexReader::read_at_pin`] must reject one that is `Some`.
+    fn read_at_pin_rewound(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError>;
+
     /// Interpret raw cells as `Self::Record` (identity for a UIPIR; an
     /// IIPIR maps the all-zero record to `None`).
     fn decode(&self, raw: Vec<u32>) -> Self::Record;
@@ -204,6 +218,15 @@ impl<S: rrpir_lwe::LweScheme> IndexReader for crate::client::Client<S> {
         a: &ServerAnswer,
     ) -> Result<(u32, Vec<u32>), UipirError> {
         let v = crate::client::Client::read_at_pin(self, p, a)?;
+        Ok((p.index(), v))
+    }
+
+    fn read_at_pin_rewound(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError> {
+        let v = crate::client::Client::read_at_pin_rewound(self, p, a)?;
         Ok((p.index(), v))
     }
 

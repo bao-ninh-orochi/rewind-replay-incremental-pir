@@ -75,8 +75,13 @@ keeps no per-client state and learns nothing beyond the query and its
 timing. A client can instead send its pin with the query
 (`Server::track_pin` + `Server::answer_rewound`); the server then runs
 `Rewind` and returns the answer already at the pin
-(`Client::finish_rewound`), which saves the client's multiply-adds but
+(`Client::finish_rewound`, or `Client::read_at_pin_rewound` to stop at
+`D_{t̄}[i]` for time travel), which saves the client's multiply-adds but
 makes the server learn — and keep per pin — the client's staleness (§4.5).
+The answer is marked (`ServerAnswer::rewound_to`) and every finishing
+method requires the marker its placement implies, so an answer is never
+rewound twice or not at all by mistake
+(`UipirError::RewindPlacementMismatch`).
 
 ## Moving the pin
 

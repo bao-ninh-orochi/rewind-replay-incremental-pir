@@ -333,6 +333,26 @@ of moving the pin — patch and download — then an as-of query for several
 versions strictly before the new, moved-forward pin, each checked against
 a reference database).
 
+## Server-side `Rewind` and the as-of query (§4.5)
+
+A client that sends its pin with the query (`Server::track_pin` +
+`Server::answer_rewound`, or `IncServer`'s forwarding of both) gets back an
+answer already rewound to the pin, so the time-travel layer must not
+rewind it again. `TimeTravelClient` therefore has a second set of finishing
+methods, `finish_current_rewound`, `finish_as_of_rewound` and
+`history_rewound`, which run `Recover` then the same bounded `Replay`
+(`IndexReader::read_at_pin_rewound` instead of `read_at_pin`); the target
+version `t` is still named only there. The placements cannot be confused:
+`ServerAnswer::rewound_to` records whether (and to which pin) the server
+rewound, every finishing method requires the value its placement implies,
+and a mismatch — a double `Rewind`, a missing one, or a server that
+rewound to a different pin than the client's — is
+`UipirError::RewindPlacementMismatch`, never a wrong record.
+
+**Tested by**: `tests/server_rewind.rs` (every retained version, pin moved
+and unmoved, agreement with the client-side path, every misuse),
+`tests/over_iipir.rs::server_rewound_as_of_over_iipir_decodes_bottom_at_every_version`.
+
 ## What the server learns (§6.3)
 
 The server sees each query, its time, the version it answered at, its own

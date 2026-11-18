@@ -433,6 +433,42 @@ impl<S: LweScheme> IncServer<S> {
         Ok(self.inner.answer(q)?)
     }
 
+    /// Start tracking `pin` for server-side `Rewind`
+    /// ([`IncServer::answer_rewound`]); forwards to
+    /// [`Server::track_pin`]. A [`ResizeMode::Rebuild`] resize replaces the
+    /// inner server, so **every tracked pin is dropped by it**: after a
+    /// `Resize` item, clients (whose pin is now the resize's version) must
+    /// track their new pin again. An [`ResizeMode::AppendRows`] growth keeps
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::track_pin`].
+    pub fn track_pin(&mut self, pin: u32) -> Result<(), IipirError> {
+        Ok(self.inner.track_pin(pin)?)
+    }
+
+    /// Stop tracking `pin` (a no-op if it was not tracked); forwards to
+    /// [`Server::untrack_pin`].
+    pub fn untrack_pin(&mut self, pin: u32) {
+        self.inner.untrack_pin(pin);
+    }
+
+    /// `Answer(qu, D)` with server-side `Rewind` to a tracked `pin`
+    /// (§4.5): forwards to [`Server::answer_rewound`]. The answer is
+    /// marked as rewound to `pin`
+    /// ([`rrpir_uipir::ServerAnswer::rewound_to`]); finish it with
+    /// [`crate::IncClient::finish_rewound`] or, for time travel,
+    /// `TimeTravelClient::{finish_current_rewound, finish_as_of_rewound,
+    /// history_rewound}`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::answer_rewound`].
+    pub fn answer_rewound(&self, q: &Query, pin: u32) -> Result<ServerAnswer, IipirError> {
+        Ok(self.inner.answer_rewound(q, pin)?)
+    }
+
     /// `N̂`, the current capacity. Grows only via [`IncServer::apply`]'s
     /// resizing; never shrinks.
     pub fn capacity(&self) -> u32 {

@@ -184,6 +184,21 @@ pub enum UipirError {
         /// The client's epoch now.
         current: crate::HintEpoch,
     },
+    /// A finishing method was given an answer rewound (or not) in the
+    /// wrong place: [`crate::Client::finish`]/`read_at_pin` need an answer
+    /// the *client* still has to rewind (`rewound_to == None`);
+    /// [`crate::Client::finish_rewound`]/`read_at_pin_rewound` need one the
+    /// *server* already rewound to the client's own pin
+    /// (`rewound_to == Some(pin)`). Mixing them rewinds twice or not at
+    /// all and silently decodes a wrong record, so it is rejected. Also
+    /// raised if the server rewound to a different pin than the client's.
+    RewindPlacementMismatch {
+        /// What the finishing method required of
+        /// [`crate::ServerAnswer::rewound_to`].
+        expected: Option<u32>,
+        /// What the answer carried.
+        got: Option<u32>,
+    },
     /// Wraps an error from the underlying `rrpir-lwe` operation this
     /// crate delegated to (e.g. [`crate::Server::apply_batch`]'s
     /// hint-service patch, [`crate::Client::move_pin_by_patch`]'s
@@ -266,6 +281,18 @@ impl fmt::Display for UipirError {
                     " of a different deployment (seed changed)"
                 }
             ),
+            Self::RewindPlacementMismatch { expected, got } => {
+                let show = |v: &Option<u32>| match v {
+                    Some(pin) => format!("rewound by the server to pin {pin}"),
+                    None => "not rewound (the client must rewind it)".to_string(),
+                };
+                write!(
+                    f,
+                    "answer placement mismatch: expected an answer {}, got one {}",
+                    show(expected),
+                    show(got)
+                )
+            }
             Self::Lwe(e) => write!(f, "{e}"),
         }
     }
@@ -340,6 +367,10 @@ mod tests {
             UipirError::HintEpochChanged {
                 issued: epoch(0, 0),
                 current: epoch(0, 1),
+            },
+            UipirError::RewindPlacementMismatch {
+                expected: None,
+                got: Some(1),
             },
             UipirError::Lwe(rrpir_lwe::LweError::ZeroLweDim),
         ];

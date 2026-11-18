@@ -79,14 +79,23 @@ src/
   operation in a batch (index, value width, cell range) before writing any
   of it. `Client::apply_transcript` requires `t.version() == version()+1`
   and delegates entry validation to `Staleness::apply`. `Client::finish`/
-  `read_at_pin`/`finish_rewound` check a `ServerAnswer`'s version and
-  length before it ever reaches `rewind`/`recover` (both `ServerAnswer`'s
+  `read_at_pin`/`finish_rewound`/`read_at_pin_rewound` check a
+  `ServerAnswer`'s version, length and `rewound_to` before it ever reaches `rewind`/`recover` (both `ServerAnswer`'s
   fields are public, so a caller can hand in a mismatched one — this check
   is what turns that into a typed error instead of an out-of-bounds
   panic inside `rewind`). `codec::decode` checks every field as it parses
   (magic, canonical varints, record/cell/delta ranges, trailing bytes).
   Malformed input is always a typed `UipirError`, never a panic or partial
   state.
+- **Where an answer was rewound is part of the answer.**
+  `ServerAnswer::rewound_to` is `None` from `Server::answer` and
+  `Some(pin)` from `Server::answer_rewound`. `finish`/`read_at_pin` require
+  `None`, `finish_rewound`/`read_at_pin_rewound` require `Some(client pin)`
+  (checked *after* the version/length checks), else
+  `RewindPlacementMismatch`. Never add a finishing path that does not check
+  it: a double or missing `Rewind` decodes a wrong record silently (audit C1
+  5(b)). `IndexReader` has both `read_at_pin` and `read_at_pin_rewound` for
+  the same reason.
 - **Growth (Remark 5.3) takes the new total row count, never a delta**
   (`Server::grow_rows`, `Client::grow_rows`, `GrowthEvent.rows`). A queued
   `PreparedQuery`'s `b0`/`error` are sized to the old row count and

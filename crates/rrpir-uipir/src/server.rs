@@ -82,6 +82,15 @@ pub struct ServerAnswer {
     pub answer: Answer,
     /// The server's version when this answer was computed.
     pub version: u32,
+    /// `Some(pin)` if the server already ran `Rewind` to `pin`
+    /// ([`Server::answer_rewound`]); `None` for a plain
+    /// [`Server::answer`], which the *client* must rewind. Finishing
+    /// methods check it against the method used, so rewinding twice (or
+    /// not at all, or to the wrong pin) is a typed error rather than a
+    /// silently wrong record: [`crate::Client::finish`]/`read_at_pin`
+    /// require `None`; [`crate::Client::finish_rewound`]/
+    /// `read_at_pin_rewound` require `Some(client pin)`.
+    pub rewound_to: Option<u32>,
 }
 
 /// A row-capacity growth (Remark 5.3): always the **new total** row
@@ -245,6 +254,7 @@ impl<S: LweScheme> Server<S> {
         Ok(ServerAnswer {
             answer: ans,
             version: self.version,
+            rewound_to: None,
         })
     }
 
@@ -298,6 +308,7 @@ impl<S: LweScheme> Server<S> {
         Ok(ServerAnswer {
             answer: ans,
             version: self.version,
+            rewound_to: Some(pin),
         })
     }
 
