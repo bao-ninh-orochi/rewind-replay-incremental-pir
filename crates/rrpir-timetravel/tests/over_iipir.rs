@@ -123,18 +123,19 @@ impl Oracle {
 
 /// Fold every `StreamItem` one `IncServer::apply` call produced into `tt`,
 /// in order: a resize or growth never advances the tracked version (only
-/// the batch does), so it goes through `inner_mut()` directly; the batch
-/// is the one item that does, so it goes through
-/// `TimeTravelClient::apply_transcript`, which keeps the archive index in
-/// lockstep with it (`rrpir_timetravel::client`'s module docs).
+/// the batch does), so it goes through
+/// `TimeTravelClient::apply_layout_event`; the batch is the one item that
+/// does, so it goes through `TimeTravelClient::apply_transcript`, which
+/// keeps the archive index in lockstep with it
+/// (`rrpir_timetravel::client`'s module docs).
 fn apply_outcome<S: LweScheme>(
     tt: &mut TimeTravelClient<IncClient<S>>,
     outcome: &MutationOutcome<S>,
 ) {
     for item in &outcome.items {
-        match item {
-            StreamItem::Batch(trans) => tt.apply_transcript(trans).unwrap(),
-            other => tt.inner_mut().apply(other).unwrap(),
+        match item.clone().into_layout_event() {
+            Ok(event) => tt.apply_layout_event(&event).unwrap(),
+            Err(trans) => tt.apply_transcript(&trans).unwrap(),
         }
     }
 }
@@ -241,7 +242,7 @@ fn check_all_slots_and_versions<S: LweScheme>(
     let cur = tt.inner().version();
     let mut cov = Coverage::default();
     for slot in 0..num_slots {
-        let pending = tt.inner_mut().query(slot, rng).unwrap();
+        let pending = tt.query(slot, rng).unwrap();
         let ans = server.answer(pending.query()).unwrap();
         let at_cur = oracle.at(cur, slot);
         for t in *tt.reach().start()..=*tt.reach().end() {
@@ -537,7 +538,7 @@ fn theorem_6_1_over_iipir_every_version_deployed_n() {
 // ---- resize / growth inside the window -----------------------------------
 
 /// A batch that forces a `Rebuild` resize mid-window (Proposition 5.2): the
-/// client applies the resulting `Resize` via `inner_mut()`, then continues;
+/// client applies the resulting `Resize` via `apply_layout_event`, then continues;
 /// as-of queries for versions before, at, and after the resize all match
 /// the reference, and the pin becomes the resize's version (paper §6.3: "a
 /// resize is such a scheduled move for every client").
@@ -734,7 +735,7 @@ fn deleted_value_readable_before_its_deletion_over_iipir() {
     let outcome = server.apply(&batch, &mut rng).unwrap();
     apply_outcome(&mut tt, &outcome);
 
-    let pending = tt.inner_mut().query(0, &mut rng).unwrap();
+    let pending = tt.query(0, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     assert_eq!(
@@ -789,7 +790,7 @@ fn bottom_before_insert_value_after() {
     assert_eq!(outcome1.assigned, vec![1], "smallest free slot is 1");
     apply_outcome(&mut tt, &outcome1);
 
-    let pending = tt.inner_mut().query(1, &mut rng).unwrap();
+    let pending = tt.query(1, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     for t in [0u32, still_bottom_version] {
@@ -850,7 +851,7 @@ fn history_over_iipir_includes_bottom_intervals() {
         apply_outcome(&mut tt, &outcome);
     }
 
-    let pending = tt.inner_mut().query(target, &mut rng).unwrap();
+    let pending = tt.query(target, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
     let history = tt.history(&pending, &ans).unwrap();
 
@@ -866,4 +867,70 @@ fn history_over_iipir_includes_bottom_intervals() {
         expected.iter().any(|(_, v)| v.is_none()),
         "history must include a bottom interval for the delete-to-reinsert gap"
     );
+}
+
+/// Server-side `Rewind` through the IIPIR (`IncServer::track_pin` /
+/// `answer_rewound`): `finish_as_of_rewound` / `finish_current_rewound` /
+/// `history_rewound` read `⊥` and live values correctly at every version,
+/// agreeing with the client-rewind path; the wrong placement is rejected.
+#[test]
+fn server_rewound_as_of_over_iipir_decodes_bottom_at_every_version() {
+    const CAPACITY: u32 = 4;
+    const RECORD_CELLS: u32 = 2;
+    const PLAINTEXT_BITS: u32 = 8;
+    const LWE_DIM: u32 = 32;
+
+    let initial: Vec<Option<Vec<u32>>> = vec![Some(vec![5, 5]), None, Some(vec![6, 6]), None];
+    let mut oracle = Oracle::new(initial.clone());
+    let (mut server, public) = deploy_iipir::<Frodo>(
+        LWE_DIM,
+        CAPACITY,
+        RECORD_CELLS,
+        PLAINTEXT_BITS,
+        &initial,
+        ResizeMode::Rebuild,
+        None,
+        [91u8; 32],
+    );
+    let mut tt = TimeTravelClient::new(IncClient::<Frodo>::new(&public, 0));
+    server.track_pin(0).unwrap();
+    let mut rng = ChaCha20Rng::from_seed([92u8; 32]);
+
+    for batch in [
+        vec![IncOp::Delete { slot: 0 }],
+        vec![IncOp::Insert { value: vec![9, 9] }], // fills slot 0 again
+        vec![IncOp::Update {
+            slot: 2,
+            value: vec![1, 2],
+        }],
+    ] {
+        oracle.apply_batch(&batch);
+        let outcome = server.apply(&batch, &mut rng).unwrap();
+        apply_outcome(&mut tt, &outcome);
+    }
+
+    for slot in [0u32, 1, 2] {
+        let pending = tt.query(slot, &mut rng).unwrap();
+        let rewound = server.answer_rewound(pending.query(), 0).unwrap();
+        let plain = server.answer(pending.query()).unwrap();
+        for t in tt.reach() {
+            assert_eq!(
+                tt.finish_as_of_rewound(&pending, &rewound, t).unwrap(),
+                oracle.at(t, slot),
+                "slot={slot} t={t}"
+            );
+        }
+        assert_eq!(
+            tt.finish_current_rewound(&pending, &rewound).unwrap(),
+            oracle.at(oracle.version(), slot)
+        );
+        assert_eq!(
+            tt.history_rewound(&pending, &rewound).unwrap(),
+            tt.history(&pending, &plain).unwrap(),
+            "slot={slot}"
+        );
+        // Wrong placement is a typed error on this reader too.
+        assert!(tt.finish_current(&pending, &rewound).is_err());
+        assert!(tt.finish_current_rewound(&pending, &plain).is_err());
+    }
 }

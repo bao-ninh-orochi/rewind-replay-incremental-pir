@@ -50,7 +50,7 @@ fn history_matches_reference() {
     let (server, mut tt, oracle) = history_setup();
     let mut rng = ChaCha20Rng::from_seed([32u8; 32]);
     let record = 2u32;
-    let pending = tt.inner_mut().query(record, &mut rng).unwrap();
+    let pending = tt.query(record, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
     let history = tt.history(&pending, &ans).unwrap();
 
@@ -75,7 +75,7 @@ fn one_query_reads_every_version() {
     let (server, mut tt, oracle) = history_setup();
     let mut rng = ChaCha20Rng::from_seed([33u8; 32]);
     let record = 0u32;
-    let pending = tt.inner_mut().query(record, &mut rng).unwrap(); // the one query
+    let pending = tt.query(record, &mut rng).unwrap(); // the one query
     let ans = server.answer(pending.query()).unwrap(); // the one answer
 
     for t in *tt.reach().start()..=*tt.reach().end() {
@@ -93,7 +93,7 @@ fn replay_to_matches_finish_as_of_and_rejects_bad_input() {
     let (server, mut tt, oracle) = history_setup();
     let mut rng = ChaCha20Rng::from_seed([34u8; 32]);
     let record = 2u32;
-    let pending = tt.inner_mut().query(record, &mut rng).unwrap();
+    let pending = tt.query(record, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
     let v_pin = tt.inner().read_at_pin(&pending, &ans).unwrap();
 

@@ -9,7 +9,7 @@ pub mod server;
 pub use client::IncClient;
 pub use error::IipirError;
 pub use op::IncOp;
-pub use server::{IncServer, MutationOutcome, ResizeMode, StreamItem};
+pub use server::{IncServer, LayoutEvent, MutationOutcome, ResizeMode, StreamItem};
 
 /// Is `value` the all-zero record? Shared by [`server::IncServer::setup`]/
 /// `apply` (rejecting a live all-zero record — paper §3.2: "no insert or

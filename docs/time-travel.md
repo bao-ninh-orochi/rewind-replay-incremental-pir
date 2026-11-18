@@ -119,13 +119,26 @@ because it is not chosen until after the server has already answered).
 identity above relies on `F_{t̄→k}` (from `inner`) and `P(k)` (from the
 archive index) naming the *same* `k` — `TimeTravelClient` maintains
 `index.latest() == inner.version()` as an invariant, advancing both
-together only inside `apply_transcript`. Because `inner_mut()` is public
-(needed for pin moves and, for an incremental client, resize/growth
-events, none of which change `version()`), a caller could otherwise
-advance `inner` directly — e.g. call its own `apply_transcript` — and
-desynchronize the two. `apply_transcript` checks the invariant itself,
-first, and returns `TtError::Desynchronized` rather than assuming it
-still holds (test: `direct_inner_apply_is_reported_not_panicking`).
+together only inside `apply_transcript`. `TimeTravelClient` therefore
+offers no mutable access to the inner client (there is no `inner_mut()`;
+`inner()` is read-only). The operations a caller needs on it — drawing
+queries, moving the pin, and, for an incremental client, applying a
+resize/growth event, none of which change `version()` — are the wrapper's
+own methods (`query`, `prepare`, `move_pin_by_patch`,
+`move_pin_by_download`, `apply_layout_event`), backed by the
+`rrpir_uipir::IndexClient` trait whose contract is that none of them
+changes `version()`. A hand-written `IndexClient` that broke that contract
+is still caught: every reading method and `apply_transcript` check the
+invariant and return `TtError::Desynchronized` rather than a wrong value
+(test: `a_version_advance_behind_the_index_is_reported_by_every_method`).
+
+`apply_transcript` is itself two-phase: the inner client bounds a running
+sum relative to the *pin* and the archive index relative to the archive
+*base*, and after a pin move a canonical transcript can pass one bound and
+fail the other. It validates against the index (`ArchiveIndex::prepare`),
+lets `inner` validate and apply atomically, and only then commits the
+index, so a rejection from either side leaves both unchanged (test:
+`tests/validation.rs`, `malformed_transcript_after_a_pin_move_is_a_typed_error_and_changes_nothing`).
 
 ## Theorem 6.1 (time travel)
 
@@ -208,8 +221,9 @@ the window needs no support code here either, because of how
 `Resize`/`Grow` changes the inner client's layout (and, for a resize, its
 hint and pin) but never its tracked `version()` — only the batch's own
 `StreamItem::Batch` does that — so a caller folds a `Resize`/`Grow` in via
-`inner_mut()` directly and reserves `TimeTravelClient::apply_transcript`
-for the `Batch` item alone (`crates/rrpir-timetravel/CLAUDE.md`). A resize
+`TimeTravelClient::apply_layout_event` (`StreamItem::into_layout_event`
+splits the two) and reserves `TimeTravelClient::apply_transcript` for the
+`Batch` item alone (`crates/rrpir-timetravel/CLAUDE.md`). A resize
 is thus exactly the "moved pin" case above (§6.3: "a resize is such a
 scheduled move for every client"): `Rewind` starts using the new layout
 immediately, while `Replay` keeps using the archive, which names records
@@ -312,12 +326,32 @@ constant. For a target `t < t̄`, `Replay` moves the record *backward*.
 **Enforced by**: nothing in `rrpir-timetravel` reads the pin except
 through `IndexReader::staleness`/`read_at_pin`, both of which already
 reflect wherever the pin currently is — a pin move is entirely the inner
-client's own affair (`inner_mut()`).
+client's own affair (`TimeTravelClient::move_pin_by_patch`/`move_pin_by_download`).
 
 **Tested by**: `tests/pin_moves.rs::moved_pin_reads_backward` (both ways
 of moving the pin — patch and download — then an as-of query for several
 versions strictly before the new, moved-forward pin, each checked against
 a reference database).
+
+## Server-side `Rewind` and the as-of query (§4.5)
+
+A client that sends its pin with the query (`Server::track_pin` +
+`Server::answer_rewound`, or `IncServer`'s forwarding of both) gets back an
+answer already rewound to the pin, so the time-travel layer must not
+rewind it again. `TimeTravelClient` therefore has a second set of finishing
+methods, `finish_current_rewound`, `finish_as_of_rewound` and
+`history_rewound`, which run `Recover` then the same bounded `Replay`
+(`IndexReader::read_at_pin_rewound` instead of `read_at_pin`); the target
+version `t` is still named only there. The placements cannot be confused:
+`ServerAnswer::rewound_to` records whether (and to which pin) the server
+rewound, every finishing method requires the value its placement implies,
+and a mismatch — a double `Rewind`, a missing one, or a server that
+rewound to a different pin than the client's — is
+`UipirError::RewindPlacementMismatch`, never a wrong record.
+
+**Tested by**: `tests/server_rewind.rs` (every retained version, pin moved
+and unmoved, agreement with the client-side path, every misuse),
+`tests/over_iipir.rs::server_rewound_as_of_over_iipir_decodes_bottom_at_every_version`.
 
 ## What the server learns (§6.3)
 

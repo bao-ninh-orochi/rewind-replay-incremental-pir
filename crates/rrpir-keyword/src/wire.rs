@@ -100,6 +100,9 @@ pub struct KeywordAnswer {
 pub struct KeywordPending {
     pub(crate) fingerprint: u64,
     pub(crate) segments: Vec<Pending>,
+    /// The client's rebuild epoch when this query was drawn; every
+    /// finishing method rejects it once a `Rebuild` has moved the client on.
+    pub(crate) epoch: u32,
 }
 
 impl KeywordPending {

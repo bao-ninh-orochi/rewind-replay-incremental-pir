@@ -171,6 +171,34 @@ pub enum UipirError {
         /// The client's pin now.
         current_pin: u32,
     },
+    /// [`crate::Client::finish`]/`read_at_pin`/`finish_rewound`: `p` was
+    /// issued under a different [`crate::HintEpoch`] than the client's
+    /// current one -- the client's hint or whole deployment was replaced
+    /// (a rebuild resize, a pin move for a precomputed query) while the
+    /// query was in flight. Decoding it would silently yield a wrong
+    /// record whenever the new deployment has the same shape, so it is
+    /// rejected; draw a fresh query.
+    HintEpochChanged {
+        /// The epoch the query was issued under.
+        issued: crate::HintEpoch,
+        /// The client's epoch now.
+        current: crate::HintEpoch,
+    },
+    /// A finishing method was given an answer rewound (or not) in the
+    /// wrong place: [`crate::Client::finish`]/`read_at_pin` need an answer
+    /// the *client* still has to rewind (`rewound_to == None`);
+    /// [`crate::Client::finish_rewound`]/`read_at_pin_rewound` need one the
+    /// *server* already rewound to the client's own pin
+    /// (`rewound_to == Some(pin)`). Mixing them rewinds twice or not at
+    /// all and silently decodes a wrong record, so it is rejected. Also
+    /// raised if the server rewound to a different pin than the client's.
+    RewindPlacementMismatch {
+        /// What the finishing method required of
+        /// [`crate::ServerAnswer::rewound_to`].
+        expected: Option<u32>,
+        /// What the answer carried.
+        got: Option<u32>,
+    },
     /// Wraps an error from the underlying `rrpir-lwe` operation this
     /// crate delegated to (e.g. [`crate::Server::apply_batch`]'s
     /// hint-service patch, [`crate::Client::move_pin_by_patch`]'s
@@ -241,6 +269,30 @@ impl fmt::Display for UipirError {
                 f,
                 "prepared query issued at pin {issued_at_pin} is stale: current pin is {current_pin}"
             ),
+            Self::HintEpochChanged { issued, current } => write!(
+                f,
+                "query issued under hint epoch (generation {}) is stale: client is at \
+                 generation {}{}",
+                issued.generation(),
+                current.generation(),
+                if issued.seed() == current.seed() {
+                    ""
+                } else {
+                    " of a different deployment (seed changed)"
+                }
+            ),
+            Self::RewindPlacementMismatch { expected, got } => {
+                let show = |v: &Option<u32>| match v {
+                    Some(pin) => format!("rewound by the server to pin {pin}"),
+                    None => "not rewound (the client must rewind it)".to_string(),
+                };
+                write!(
+                    f,
+                    "answer placement mismatch: expected an answer {}, got one {}",
+                    show(expected),
+                    show(got)
+                )
+            }
             Self::Lwe(e) => write!(f, "{e}"),
         }
     }
@@ -255,6 +307,22 @@ mod tests {
     //! `Display` message and that `LweError` wraps through cleanly.
 
     use super::*;
+
+    /// A `HintEpoch` with the given seed byte and generation, built the
+    /// public way: a client's epoch bumped `generation` times.
+    fn epoch(seed_byte: u8, generation: u64) -> crate::HintEpoch {
+        use rrpir_lwe::{Database, Frodo, Layout, LweConfig, setup};
+        let layout = Layout::new(2, 1, 1).unwrap();
+        let config = LweConfig::new(8, 4).unwrap();
+        let db = Database::from_records(layout, &[1, 2], 4).unwrap();
+        let built = setup::<Frodo>(config, db, [seed_byte; 32]).unwrap();
+        let (_server, public) = crate::Server::new(built, 0);
+        let mut client = crate::Client::<Frodo>::new(&public, 0);
+        for _ in 0..generation {
+            client.move_pin_by_patch().unwrap();
+        }
+        client.hint_epoch()
+    }
 
     #[test]
     fn every_variant_displays_something_specific() {
@@ -295,6 +363,14 @@ mod tests {
             UipirError::PreparedQueryStale {
                 issued_at_pin: 0,
                 current_pin: 3,
+            },
+            UipirError::HintEpochChanged {
+                issued: epoch(0, 0),
+                current: epoch(0, 1),
+            },
+            UipirError::RewindPlacementMismatch {
+                expected: None,
+                got: Some(1),
             },
             UipirError::Lwe(rrpir_lwe::LweError::ZeroLweDim),
         ];

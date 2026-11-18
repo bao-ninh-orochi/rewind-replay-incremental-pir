@@ -103,6 +103,46 @@ pub enum StreamItem<S> {
     Batch(Transcript),
 }
 
+/// The non-batch [`StreamItem`]s: the events that change a client's layout
+/// (and, for a resize, its hint and pin) but never its version. This is
+/// what [`rrpir_uipir::IndexClient::LayoutEvent`] is for an
+/// [`crate::IncClient`], so a wrapper that must keep its own state in step
+/// with the client's version (`rrpir-timetravel`) can accept layout events
+/// without being able to accept a version-advancing batch by mistake.
+#[derive(Clone, Debug)]
+pub enum LayoutEvent<S> {
+    /// As [`StreamItem::Resize`].
+    Resize {
+        /// The version the new deployment describes (the client's current
+        /// version; anything else is rejected).
+        version: u32,
+        /// The freshly built deployment to move to.
+        public: SetupPublic<S>,
+    },
+    /// As [`StreamItem::Grow`].
+    Grow(GrowthEvent),
+}
+
+impl<S> StreamItem<S> {
+    /// Split a stream item into the layout events (`Ok`) and the batch
+    /// transcript (`Err`, handed back untouched), so a caller can route
+    /// each kind to the method that handles it:
+    ///
+    /// ```ignore
+    /// match item.into_layout_event() {
+    ///     Ok(event) => tt.apply_layout_event(&event)?,
+    ///     Err(transcript) => tt.apply_transcript(&transcript)?,
+    /// }
+    /// ```
+    pub fn into_layout_event(self) -> Result<LayoutEvent<S>, Transcript> {
+        match self {
+            Self::Resize { version, public } => Ok(LayoutEvent::Resize { version, public }),
+            Self::Grow(event) => Ok(LayoutEvent::Grow(event)),
+            Self::Batch(trans) => Err(trans),
+        }
+    }
+}
+
 /// What one [`IncServer::apply`] call produced.
 #[derive(Clone, Debug)]
 pub struct MutationOutcome<S> {
@@ -391,6 +431,42 @@ impl<S: LweScheme> IncServer<S> {
     /// As [`Server::answer`].
     pub fn answer(&self, q: &Query) -> Result<ServerAnswer, IipirError> {
         Ok(self.inner.answer(q)?)
+    }
+
+    /// Start tracking `pin` for server-side `Rewind`
+    /// ([`IncServer::answer_rewound`]); forwards to
+    /// [`Server::track_pin`]. A [`ResizeMode::Rebuild`] resize replaces the
+    /// inner server, so **every tracked pin is dropped by it**: after a
+    /// `Resize` item, clients (whose pin is now the resize's version) must
+    /// track their new pin again. An [`ResizeMode::AppendRows`] growth keeps
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::track_pin`].
+    pub fn track_pin(&mut self, pin: u32) -> Result<(), IipirError> {
+        Ok(self.inner.track_pin(pin)?)
+    }
+
+    /// Stop tracking `pin` (a no-op if it was not tracked); forwards to
+    /// [`Server::untrack_pin`].
+    pub fn untrack_pin(&mut self, pin: u32) {
+        self.inner.untrack_pin(pin);
+    }
+
+    /// `Answer(qu, D)` with server-side `Rewind` to a tracked `pin`
+    /// (§4.5): forwards to [`Server::answer_rewound`]. The answer is
+    /// marked as rewound to `pin`
+    /// ([`rrpir_uipir::ServerAnswer::rewound_to`]); finish it with
+    /// [`crate::IncClient::finish_rewound`] or, for time travel,
+    /// `TimeTravelClient::{finish_current_rewound, finish_as_of_rewound,
+    /// history_rewound}`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::answer_rewound`].
+    pub fn answer_rewound(&self, q: &Query, pin: u32) -> Result<ServerAnswer, IipirError> {
+        Ok(self.inner.answer_rewound(q, pin)?)
     }
 
     /// `N̂`, the current capacity. Grows only via [`IncServer::apply`]'s

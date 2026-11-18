@@ -24,7 +24,10 @@ src/
              (StalenessUpdate's archive-side twin), suffix (Eq. (4)),
              change_versions, prune_before, points/memory_bytes
   client.rs  TimeTravelClient<C: IndexReader> -- new, join, apply_transcript,
-             finish_current, finish_as_of, history, prune_before, reach
+             finish_current, finish_as_of, history (+ _rewound twins for
+             server-rewound answers), prune_before, reach;
+             for C: IndexClient also query, prepare, move_pin_by_*,
+             apply_layout_event
   lib.rs     crate docs (= README.md via include_str!) + re-exports
 ```
 
@@ -35,7 +38,8 @@ src/
   makes Theorem 6.1 apply to both §4 and §5; every method in `client.rs`
   is written only against `IndexReader`'s surface (`version`, `pin`,
   `staleness`, `plaintext_bits`, `record_cells`, `num_records`,
-  `apply_transcript`, `read_at_pin`, `decode`) — never against
+  `apply_transcript`, `read_at_pin`, `decode`) plus, for the mutating
+  methods, `IndexClient`'s — never against
   `rrpir_uipir::Client` directly.
 - **As-of Replay uses the client's live `F` plus one archive lookup**
   (`F_{t̄→t}[i] = F_{t̄→k}[i] − (P(k) − P(t))`, a form of the paper's
@@ -46,26 +50,39 @@ src/
 - **`index.latest() == inner.version()` always**, outside the one method
   that changes either (`TimeTravelClient::apply_transcript`). Both
   `TimeTravelClient::new` and `::join` establish this at construction, and
-  no *safe* path changes `inner`'s version or the index's `latest` any
-  other way. But `inner_mut()` is public, so a caller *can* break this
-  invariant by advancing `inner` directly (e.g. calling its own
-  `apply_transcript`); `apply_transcript` therefore checks
-  `index.latest() == inner.version()` itself, first, and returns
+  no path changes `inner`'s version or the index's `latest` any other way:
+  **there is no `inner_mut()`**. `inner()` is read-only, and the
+  operations a caller needs on the wrapped client are `TimeTravelClient`'s
+  own methods (`query`, `prepare`, `move_pin_by_patch`,
+  `move_pin_by_download`, `apply_layout_event`), each backed by the
+  `rrpir_uipir::IndexClient` trait, whose contract is that none of them
+  changes `version()`. Handing out `&mut C` is what let a caller call the
+  inner `apply_transcript` and read silently wrong as-of values until the
+  next transcript (audit C1 5(c)); do not reintroduce it. As defence in
+  depth against a third-party `IndexClient` that breaks its contract,
+  `apply_transcript`, `finish_*`, `history`, `replay_to` and the pin/layout
+  methods check `index.latest() == inner.version()` and return
   `TtError::Desynchronized` rather than assuming it (test:
-  `direct_inner_apply_is_reported_not_panicking`) — only *given* that
-  check has already passed does its second step (`index.ingest`)
-  `.expect()` rather than propagate an error; see that method's doc
-  comment. `inner_mut()`'s own doc comment lists which operations are
-  safe to run through it (queries, pin moves, resize/growth) and which
-  are not (transcripts — always go through
-  `TimeTravelClient::apply_transcript`).
+  `a_version_advance_behind_the_index_is_reported_by_every_method`), and
+  `reach()` reports the index's range, not `inner`'s version.
+  **`apply_transcript` is two-phase and never `.expect`s.** `inner` bounds
+  a running sum relative to its *pin* (`Staleness::apply`), the index
+  relative to the archive *base*, and the two differ after a pin move, so
+  a canonical transcript can pass one and fail the other. It therefore runs
+  `ArchiveIndex::prepare` (pure validation), then `inner.apply_transcript`
+  (atomic), then `ArchiveIndex::commit`; whichever side rejects, neither
+  has changed (test: `tests/validation.rs`,
+  `malformed_transcript_after_a_pin_move_is_a_typed_error_and_changes_nothing`).
+  Any new method that must advance both sides has to follow the same
+  order.
 - **An IIPIR resize or growth never advances `inner.version()`.**
   `rrpir_iipir::IncClient::apply` on a `StreamItem::Resize`/`Grow` changes
   only the inner client's layout (and, for a resize, its hint and pin),
   never its tracked version — only the batch's own `StreamItem::Batch`
-  does that — which is exactly why the two go through `inner_mut()`
-  directly rather than through `apply_transcript` (see the invariant
-  above): routing a `Resize`/`Grow` through `apply_transcript` instead
+  does that — which is exactly why the two go through
+  `TimeTravelClient::apply_layout_event` (an `rrpir_iipir::LayoutEvent`, from
+  `StreamItem::into_layout_event`) rather than through `apply_transcript`
+  (see the invariant above): routing a `Resize`/`Grow` through `apply_transcript` instead
   would trip the `Desynchronized` check on the *next* real transcript, not
   fail cleanly at the resize itself. A resize is the §6.3 "moved pin" case
   (`docs/time-travel.md`): the archive index needs no special handling for
@@ -99,6 +116,13 @@ src/
   growth), and ingests each transcript through `ArchiveIndex::ingest`'s
   own validation. It never asks `inner` to decode anything to check the
   archive — a newly joining client cannot yet trust that.
+- **Server-rewound answers have their own finishing methods.**
+  `finish_current`/`finish_as_of`/`history` take a plain answer the client
+  rewinds (`IndexReader::read_at_pin`); `finish_current_rewound`/
+  `finish_as_of_rewound`/`history_rewound` take one the server already
+  rewound (`IndexReader::read_at_pin_rewound`, `Recover` only). Both halves
+  share `value_at` for the bounded `Replay`; `ServerAnswer::rewound_to` makes
+  using the wrong one a typed error (tests: `tests/server_rewind.rs`).
 - **The target version `t` is a parameter only of `finish_as_of`** (and,
   through it, `finish_current`/`history`) — never of `query`/`read_at_pin`,
   which run to completion before `t` is ever named (test:

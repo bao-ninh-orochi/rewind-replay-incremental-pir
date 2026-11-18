@@ -13,14 +13,17 @@ Status: implemented.
 src/
   error.rs   IipirError (Display + Error, From<UipirError>, From<LweError>)
   op.rs      IncOp { Insert{value}, InsertAt{slot,value}, Update{slot,value}, Delete{slot} }
-  server.rs  ResizeMode, StreamItem<S> (Resize/Grow/Batch), MutationOutcome<S>,
+  server.rs  ResizeMode, StreamItem<S> (Resize/Grow/Batch), LayoutEvent<S>
+             (Resize/Grow: the non-batch items), MutationOutcome<S>,
              IncServer<S> (inner: rrpir_uipir::Server<S>, free: BTreeSet<u32>,
              mode, budget) -- setup, apply (dry run + resize + translate +
-             apply), answer, capacity/live/version/params, rebuild/append_rows
+             apply), answer, track_pin/untrack_pin/answer_rewound (forward;
+             a Rebuild drops tracked pins), capacity/live/version/params, rebuild/append_rows
              (private), least_doubling, check_budget (free functions)
   client.rs  IncClient<S> (inner: rrpir_uipir::Client<S>) -- new, apply
-             (StreamItem), query, finish (decodes bottom), inner/inner_mut;
-             impl IndexReader (Record = Option<Vec<u32>>)
+             (StreamItem), apply_layout (LayoutEvent), query, finish (decodes
+             bottom), inner/inner_mut; impl IndexReader (Record =
+             Option<Vec<u32>>) and IndexClient
   lib.rs     crate docs (= README.md via include_str!) + re-exports;
              is_all_zero/decode_bottom (pub(crate), shared by server+client)
 ```
@@ -32,7 +35,10 @@ src/
   anything `pub(crate)` from `rrpir_uipir`, and never reach past `IncServer`'s
   `inner: Server<S>`/`IncClient`'s `inner: Client<S>` from outside this crate
   (both are private fields; `inner()`/`inner_mut()` are the only doors, and
-  they hand back `rrpir_uipir` types, not internals).
+  they hand back `rrpir_uipir` types, not internals). `inner_mut()` is for
+  direct drivers only: `rrpir-timetravel` takes ownership of the client and
+  reaches it through `IndexClient` (which `IncClient` implements, with
+  `LayoutEvent<S>` for resize/growth), never through `&mut`.
 - **No stored capacity or record width.** `IncServer::capacity()` always
   reads `inner.params().layout().num_records()`, `record_cells()` always reads
   `inner.params().layout().record_cells()`. Both resize modes can change the
@@ -68,8 +74,12 @@ src/
   `setup`, never renegotiated) and the *new* geometry
   (`rrpir_lwe::meets_budget`). `None` exists only for toy-dimension tests.
 - **A resize is a scheduled pin move (paper §6.3), not a patch.**
-  `IncClient::apply` on `StreamItem::Resize` calls `Client::new`, never
-  `move_pin_by_patch`/`move_pin_by_download` — every client ends up at
-  exactly the same fresh state regardless of what it held before.
+  `IncClient::apply` on `StreamItem::Resize` calls `Client::replace` (the
+  state `Client::new` builds, but the inner client's `HintEpoch` keeps
+  counting), never `move_pin_by_patch`/`move_pin_by_download` — every client
+  ends up at exactly the same fresh state regardless of what it held before.
+  Never `self.inner = Client::new(..)`: a restarted epoch would let a query
+  issued before the resize decode silently wrong when the new deployment has
+  the same shape (test: `tests/in_flight_resize.rs`).
 - No `unsafe`; measured code stays single-threaded, non-SIMD; every fallible
   entry point returns `Result<_, IipirError>`, never panics on caller input.

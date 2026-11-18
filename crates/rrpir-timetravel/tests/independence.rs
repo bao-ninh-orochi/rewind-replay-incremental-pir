@@ -50,7 +50,7 @@ fn as_of_at_current_equals_finish() {
         .unwrap();
     tt.apply_transcript(&trans).unwrap();
 
-    let pending = tt.inner_mut().query(2, &mut rng).unwrap();
+    let pending = tt.query(2, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     let via_finish = tt.inner().finish(&pending, &ans).unwrap();
@@ -83,13 +83,13 @@ fn query_independent_of_target_version() {
     let mut tt_a = TimeTravelClient::new(client_a);
     tt_a.apply_transcript(&trans).unwrap();
     let mut rng_a = ChaCha20Rng::from_seed([24u8; 32]);
-    let pending_a = tt_a.inner_mut().query(1, &mut rng_a).unwrap();
+    let pending_a = tt_a.query(1, &mut rng_a).unwrap();
 
     let client_b = Client::<Frodo>::new(&public, 0);
     let mut tt_b = TimeTravelClient::new(client_b);
     tt_b.apply_transcript(&trans).unwrap();
     let mut rng_b = ChaCha20Rng::from_seed([24u8; 32]);
-    let pending_b = tt_b.inner_mut().query(1, &mut rng_b).unwrap();
+    let pending_b = tt_b.query(1, &mut rng_b).unwrap();
 
     assert_eq!(
         pending_a.query().as_slice(),

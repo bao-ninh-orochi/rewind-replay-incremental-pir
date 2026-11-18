@@ -27,6 +27,16 @@
 //! to expose its own index accessor, so a generic caller needs no bound
 //! on `Self::Pending` beyond what this trait already provides.
 //!
+//! [`IndexClient`] is the *mutating* companion: the operations a time-travel
+//! client must be able to drive on the client it wraps (draw a query, move
+//! the pin, apply a resize/growth) **without** being able to advance its
+//! version. `rrpir-timetravel` keeps an archive index in lockstep with the
+//! wrapped client's version, so it never hands out `&mut C`; instead it
+//! exposes exactly these operations, each of which is documented (and
+//! required of implementors) to leave [`IndexReader::version`] unchanged.
+//! The one version-advancing operation, [`IndexReader::apply_transcript`],
+//! is deliberately not part of [`IndexClient`].
+//!
 //! # Related files
 //!
 //! - [`crate::client::Client`] — this crate's only implementor.
@@ -34,9 +44,11 @@
 //!   of this crate).
 
 use crate::error::UipirError;
-use crate::server::ServerAnswer;
+use crate::server::{GrowthEvent, ServerAnswer};
 use crate::staleness::Staleness;
 use crate::transcript::Transcript;
+use rand::CryptoRng;
+use rrpir_lwe::Hint;
 
 /// The read surface a time-travel client needs from an updatable (or
 /// incremental) index PIR client, independent of which one it is.
@@ -78,9 +90,92 @@ pub trait IndexReader {
         a: &ServerAnswer,
     ) -> Result<(u32, Vec<u32>), UipirError>;
 
+    /// As [`IndexReader::read_at_pin`], for an answer the *server* already
+    /// rewound to this client's pin ([`crate::Server::answer_rewound`]):
+    /// `Recover` only, no client-side `Rewind`. Returns the same
+    /// `(index, D_{t̄}[i])`, so a time-travel client can run its bounded
+    /// `Replay` from either placement. Implementations must reject an
+    /// answer whose [`ServerAnswer::rewound_to`] is not `Some(self.pin())`
+    /// ([`UipirError::RewindPlacementMismatch`]), and
+    /// [`IndexReader::read_at_pin`] must reject one that is `Some`.
+    fn read_at_pin_rewound(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError>;
+
     /// Interpret raw cells as `Self::Record` (identity for a UIPIR; an
     /// IIPIR maps the all-zero record to `None`).
     fn decode(&self, raw: Vec<u32>) -> Self::Record;
+}
+
+/// The operations a wrapper (such as `rrpir-timetravel`'s
+/// `TimeTravelClient`) may drive on an index client without being able to
+/// advance its version: drawing queries, moving the pin, and applying a
+/// layout event (a resize or row growth).
+///
+/// **Contract for implementors:** none of these methods may change
+/// [`IndexReader::version`]. A pin move changes [`IndexReader::pin`] and
+/// [`IndexReader::staleness`] (back to empty); a layout event changes the
+/// layout (and, for a resize, the hint and pin); a query changes nothing
+/// but a precomputed-query queue. The wrapper relies on this to keep its
+/// own state in step with the client.
+pub trait IndexClient: IndexReader {
+    /// A layout event this client folds in without advancing its version:
+    /// a row growth ([`GrowthEvent`]) for a UIPIR, a resize or growth for
+    /// an IIPIR.
+    type LayoutEvent;
+
+    /// `Query(index)`: draw a query for record `index`.
+    fn query<R: CryptoRng + ?Sized>(
+        &mut self,
+        index: u32,
+        rng: &mut R,
+    ) -> Result<Self::Pending, UipirError>;
+
+    /// Queue `count` precomputed query slots (see
+    /// [`crate::Client::prepare`]).
+    fn prepare<R: CryptoRng + ?Sized>(&mut self, count: usize, rng: &mut R);
+
+    /// Move the pin to the current version by patching the hint locally;
+    /// returns the multiply-adds spent (see
+    /// [`crate::Client::move_pin_by_patch`]).
+    fn move_pin_by_patch(&mut self) -> Result<usize, UipirError>;
+
+    /// Move the pin to `version` by adopting a downloaded hint (see
+    /// [`crate::Client::move_pin_by_download`]).
+    fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError>;
+
+    /// Fold in a layout event (see [`IndexClient::LayoutEvent`]).
+    fn apply_layout_event(&mut self, event: &Self::LayoutEvent) -> Result<(), UipirError>;
+}
+
+impl<S: rrpir_lwe::LweScheme> IndexClient for crate::client::Client<S> {
+    type LayoutEvent = GrowthEvent;
+
+    fn query<R: CryptoRng + ?Sized>(
+        &mut self,
+        index: u32,
+        rng: &mut R,
+    ) -> Result<Self::Pending, UipirError> {
+        crate::client::Client::query(self, index, rng)
+    }
+
+    fn prepare<R: CryptoRng + ?Sized>(&mut self, count: usize, rng: &mut R) {
+        crate::client::Client::prepare(self, count, rng);
+    }
+
+    fn move_pin_by_patch(&mut self) -> Result<usize, UipirError> {
+        crate::client::Client::move_pin_by_patch(self)
+    }
+
+    fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
+        crate::client::Client::move_pin_by_download(self, hint, version)
+    }
+
+    fn apply_layout_event(&mut self, event: &Self::LayoutEvent) -> Result<(), UipirError> {
+        crate::client::Client::grow_rows(self, event)
+    }
 }
 
 impl<S: rrpir_lwe::LweScheme> IndexReader for crate::client::Client<S> {
@@ -123,6 +218,15 @@ impl<S: rrpir_lwe::LweScheme> IndexReader for crate::client::Client<S> {
         a: &ServerAnswer,
     ) -> Result<(u32, Vec<u32>), UipirError> {
         let v = crate::client::Client::read_at_pin(self, p, a)?;
+        Ok((p.index(), v))
+    }
+
+    fn read_at_pin_rewound(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError> {
+        let v = crate::client::Client::read_at_pin_rewound(self, p, a)?;
         Ok((p.index(), v))
     }
 

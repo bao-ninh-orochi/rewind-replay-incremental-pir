@@ -14,14 +14,14 @@ pub mod staleness;
 pub mod transcript;
 
 pub use batch::Update;
-pub use client::{Client, Pending};
+pub use client::{Client, HintEpoch, Pending};
 pub use codec::{decode, encode};
 pub use error::UipirError;
 pub use policy::{
     BeforeEachQuery, BreakEven, Decision, EveryBatch, Never, OpCounts, Periodic, PinPolicy,
     PolicyEvent, PublicStaleness,
 };
-pub use reader::IndexReader;
+pub use reader::{IndexClient, IndexReader};
 pub use replay::replay;
 pub use rewind::{rewind, rewind_restricted};
 pub use server::{GrowthEvent, Server, ServerAnswer, SetupPublic};

@@ -11,10 +11,13 @@
 //!
 //! - **A resize is a scheduled pin move (paper §6.3).** [`IncClient::apply`]
 //!   on [`StreamItem::Resize`] does not patch or download a hint into the
-//!   existing `Client` — it rebuilds one from scratch via [`Client::new`],
-//!   pinned at the resize's version (`F ← ∅`), exactly as every other
-//!   client does at the same version, so all clients agree on the new
-//!   layout without any of them needing the old one's `F`.
+//!   existing `Client` — it replaces the inner client's whole deployment in
+//!   place via [`Client::replace`] (the state [`Client::new`] would build, `F ← ∅`,
+//!   pinned at the resize's version), so all clients agree on the new
+//!   layout without any of them needing the old one's `F`. The inner
+//!   client's hint epoch keeps counting across the replacement, so a query
+//!   issued before the resize is rejected ([`UipirError::HintEpochChanged`])
+//!   when finished after it instead of decoding a wrong record.
 //! - **`IncClient` adds no query-time cost.** `query`/`finish` delegate
 //!   straight to the inner `Client`; only `finish`'s return value differs
 //!   (`Option<Vec<u32>>` instead of `Vec<u32>`), by one all-zero check.
@@ -25,7 +28,7 @@
 //! # Complexity
 //!
 //! `apply`: `O(1)` plus the delegated call's cost (a resize is a full
-//! `Client::new`, `Θ(ρn)` to expand the public matrix; a growth or a batch
+//! `Client::replace`, `Θ(ρn)` to expand the public matrix; a growth or a batch
 //! is exactly `Client::grow_rows`/`apply_transcript`'s cost). `query`/
 //! `finish`: exactly `Client::query`/`finish`'s cost, per Theorem 5.1.
 //!
@@ -37,11 +40,12 @@
 //!   `rrpir-timetravel`.
 
 use crate::error::IipirError;
-use crate::server::StreamItem;
+use crate::server::{LayoutEvent, StreamItem};
 use rand::CryptoRng;
-use rrpir_lwe::LweScheme;
+use rrpir_lwe::{Hint, LweScheme};
 use rrpir_uipir::{
-    Client, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness, Transcript, UipirError,
+    Client, IndexClient, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness, Transcript,
+    UipirError,
 };
 
 /// The client side of an IIPIR deployment: a `rrpir-uipir` [`Client`] plus
@@ -61,8 +65,10 @@ impl<S: LweScheme> IncClient<S> {
     /// Fold one [`StreamItem`] from [`crate::IncServer::apply`] into this
     /// client, in the order the server produced it.
     ///
-    /// - [`StreamItem::Resize`][]: rebuild the inner client from `public`,
-    ///   pinned at `version` (a scheduled pin move, paper §6.3: `F ← ∅`).
+    /// - [`StreamItem::Resize`][]: replace the inner client's deployment
+    ///   with `public`, pinned at `version` ([`Client::replace`]; a
+    ///   scheduled pin move, paper §6.3: `F ← ∅`). Queries issued before
+    ///   it fail to finish with [`UipirError::HintEpochChanged`].
     /// - [`StreamItem::Grow`][]: [`Client::grow_rows`] — hint, pin, and `F`
     ///   unchanged (Remark 5.3).
     /// - [`StreamItem::Batch`][]: [`Client::apply_transcript`]
@@ -75,16 +81,7 @@ impl<S: LweScheme> IncClient<S> {
     /// [`UipirError`] from the delegated call.
     pub fn apply(&mut self, item: &StreamItem<S>) -> Result<(), IipirError> {
         match item {
-            StreamItem::Resize { version, public } => {
-                if *version != self.inner.version() {
-                    return Err(IipirError::VersionMismatch {
-                        expected: self.inner.version(),
-                        got: *version,
-                    });
-                }
-                self.inner = Client::new(public, *version);
-                Ok(())
-            }
+            StreamItem::Resize { version, public } => self.resize(*version, public),
             StreamItem::Grow(event) => {
                 self.inner.grow_rows(event)?;
                 Ok(())
@@ -94,6 +91,38 @@ impl<S: LweScheme> IncClient<S> {
                 Ok(())
             }
         }
+    }
+
+    /// Fold in one [`LayoutEvent`] -- the non-batch [`StreamItem`]s, which
+    /// never change the client's version. This is the method behind
+    /// [`IndexClient::apply_layout_event`] and
+    /// `rrpir_timetravel::TimeTravelClient::apply_layout_event`.
+    ///
+    /// # Errors
+    ///
+    /// As [`IncClient::apply`] for the corresponding stream item.
+    pub fn apply_layout(&mut self, event: &LayoutEvent<S>) -> Result<(), IipirError> {
+        match event {
+            LayoutEvent::Resize { version, public } => self.resize(*version, public),
+            LayoutEvent::Grow(event) => {
+                self.inner.grow_rows(event)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn resize(&mut self, version: u32, public: &SetupPublic<S>) -> Result<(), IipirError> {
+        if version != self.inner.version() {
+            return Err(IipirError::VersionMismatch {
+                expected: self.inner.version(),
+                got: version,
+            });
+        }
+        // In place, not `Client::new`: the inner client's hint epoch must
+        // keep counting so a query issued before the resize is rejected
+        // when finished after it.
+        self.inner.replace(public, version);
+        Ok(())
     }
 
     /// `Query(slot)` — delegates to the inner UIPIR.
@@ -120,14 +149,76 @@ impl<S: LweScheme> IncClient<S> {
         Ok(crate::decode_bottom(v))
     }
 
-    /// The underlying UIPIR client.
+    /// Like [`IncClient::finish`], but for an answer the server already
+    /// rewound ([`crate::IncServer::answer_rewound`]): `Recover + Replay`
+    /// only, then the `⊥` decode.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::finish_rewound`].
+    pub fn finish_rewound(
+        &self,
+        p: &Pending,
+        a: &ServerAnswer,
+    ) -> Result<Option<Vec<u32>>, IipirError> {
+        let v = self.inner.finish_rewound(p, a)?;
+        Ok(crate::decode_bottom(v))
+    }
+
+    /// The underlying UIPIR client, read-only.
     pub fn inner(&self) -> &Client<S> {
         &self.inner
     }
 
     /// Mutable access to the underlying UIPIR client.
+    ///
+    /// Kept for callers that drive an `IncClient` directly (benches,
+    /// tests). **Never hand an `IncClient` you reach through this to a
+    /// wrapper that tracks its version** (`rrpir-timetravel`'s
+    /// `TimeTravelClient` takes ownership of the client and exposes the
+    /// safe operations itself, so it never needs this).
     pub fn inner_mut(&mut self) -> &mut Client<S> {
         &mut self.inner
+    }
+}
+
+impl<S: LweScheme> IndexClient for IncClient<S> {
+    type LayoutEvent = LayoutEvent<S>;
+
+    fn query<R: CryptoRng + ?Sized>(
+        &mut self,
+        index: u32,
+        rng: &mut R,
+    ) -> Result<Self::Pending, UipirError> {
+        self.inner.query(index, rng)
+    }
+
+    fn prepare<R: CryptoRng + ?Sized>(&mut self, count: usize, rng: &mut R) {
+        self.inner.prepare(count, rng);
+    }
+
+    fn move_pin_by_patch(&mut self) -> Result<usize, UipirError> {
+        self.inner.move_pin_by_patch()
+    }
+
+    fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
+        self.inner.move_pin_by_download(hint, version)
+    }
+
+    fn apply_layout_event(&mut self, event: &Self::LayoutEvent) -> Result<(), UipirError> {
+        match event {
+            LayoutEvent::Resize { version, public } => {
+                if *version != self.inner.version() {
+                    return Err(UipirError::VersionMismatch {
+                        expected: self.inner.version(),
+                        got: *version,
+                    });
+                }
+                self.inner.replace(public, *version);
+                Ok(())
+            }
+            LayoutEvent::Grow(event) => self.inner.grow_rows(event),
+        }
     }
 }
 
@@ -169,6 +260,14 @@ impl<S: LweScheme> IndexReader for IncClient<S> {
         a: &ServerAnswer,
     ) -> Result<(u32, Vec<u32>), UipirError> {
         IndexReader::read_at_pin(&self.inner, p, a)
+    }
+
+    fn read_at_pin_rewound(
+        &self,
+        p: &Self::Pending,
+        a: &ServerAnswer,
+    ) -> Result<(u32, Vec<u32>), UipirError> {
+        IndexReader::read_at_pin_rewound(&self.inner, p, a)
     }
 
     fn decode(&self, raw: Vec<u32>) -> Self::Record {
