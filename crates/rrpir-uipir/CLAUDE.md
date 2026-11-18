@@ -57,6 +57,9 @@ src/
   Pure row growth is safe without a bump: the hint is unchanged and the
   old query's length no longer matches `ρ`, which `rewind_restricted`
   rejects (test: `row_growth_keeps_the_epoch_and_length_checks_reject_old_queries`).
+  The server-rewound path has no client `Rewind` and hence no length check,
+  and does not need one: it still decodes exactly across a growth (test:
+  `server_rewound_answer_still_decodes_across_row_growth`).
 - **`F = D_k − D_{t̄}` over `Z`, checked `i32`, never reduced mod `p`**
   (Remark 4.2). `Staleness::apply` validates every resulting sum stays in
   `(−p,p)` before writing any of them (atomic), and `support()` (the

@@ -835,4 +835,24 @@ mod tests {
             Err(UipirError::LengthMismatch { what: "query", .. })
         ));
     }
+
+    /// The server-rewound path never runs a client-side `Rewind`, so it has
+    /// no query-length check to trip over a row growth -- and none is
+    /// needed: the answer was computed from the old database (whose extra
+    /// rows are zeros in the new one), the hint is unchanged by the growth,
+    /// and a record's column does not depend on the row count, so the
+    /// decode is still exact. Pinned here so the two paths' different
+    /// behaviour across a growth is a documented decision, not an accident.
+    #[test]
+    fn server_rewound_answer_still_decodes_across_row_growth() {
+        let (mut server, public) = deploy();
+        let mut client = Client::<Frodo>::new(&public, 0);
+        let mut rng = ChaCha20Rng::from_seed([7u8; 32]);
+        server.track_pin(0).unwrap();
+        let pending = client.query(1, &mut rng).unwrap();
+        let ans = server.answer_rewound(pending.query(), 0).unwrap();
+        let event = server.grow_rows(6).unwrap();
+        client.grow_rows(&event).unwrap();
+        assert_eq!(client.finish_rewound(&pending, &ans).unwrap(), vec![3, 4]);
+    }
 }
