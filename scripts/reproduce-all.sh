@@ -31,7 +31,8 @@
 # report (only) is deferred to the log file rather than echoed live; the
 # command's own stdout/stderr otherwise stream through exactly as before.
 #
-# --dev runs the same eleven steps at dev scale (both dev-frodo and
+# --dev runs the same steps (t7real is paper-scale only: at dev scale the t7 step
+# already runs every mode) at dev scale (both dev-frodo and
 # dev-simple for every scale-dependent step, mirroring smoke.sh's own
 # sweep) -- minutes, not hours; a fast end-to-end check of the whole
 # pipeline, not a source of paper numbers.
@@ -44,7 +45,7 @@
 # wrote. Starting a clean paper-scale run over: clear $RRPIR_RESULTS_DIR
 # (default results/) first.
 #
-# --skip <ids> (comma-separated step ids: n0,t1,f1,f2,t3,t4,t5,t6,t7,builds,report)
+# --skip <ids> (comma-separated step ids: n0,t1,f1,f2,t3,t4,t5,t6,t7,t7real,builds,report)
 # leaves those steps out, e.g. --skip t6 when the eth_getBalance
 # application is measured elsewhere. The T7 step needs the real trace: set
 # RRPIR_ETH_TRACE to an ETHDIFF1 file (docs/t7-trace.md); without it the step
@@ -112,6 +113,7 @@ step_eta() {
         t5)     echo "seconds (pure counting; the whole-state optimum is O(T^2) over about 4n events per trace)" ;;
         t6)     echo "several minutes, dominated by two serial per-segment Setup calls at store-build time" ;;
         t7)     echo "ops mode only (clock and archive are opt-in, scripts/t7-trace.sh --mode): seconds on the real day trace without the whole-state optimum, about 5 s and 1 GiB per config on the week; the O(T^2) whole-state optimum adds about 2 minutes per price triple and Q on the day" ;;
+        t7real) echo "clock and archive modes on frodo-16 and simple-18; an estimate of about 15 to 30 minutes per config (basis: per Q, two untimed passes of 7,200 blocks through a real server plus Q Query/Answer pairs at about 0.05 s each, then five timed simulations; the archive replays a week, 50,400 blocks, at about 5 ms per block); needs RRPIR_ETH_TRACE, and up to about 8 GiB for the week's index" ;;
         builds) echo "about an hour on an x86-64 cloud VM with AVX-512 (three from-scratch builds, a few minutes each, then T1 and F2 per build on frodo-16, simple-18 and the two cache-resident dev shapes, an estimated 15 minutes per build); the v3/v4 builds are skipped where the CPU lacks them, and on non-x86 hosts only the baseline build runs" ;;
         report) echo "seconds" ;;
         *)      echo "unknown" ;;
@@ -253,6 +255,9 @@ run_scaled_step "t4" "T4: incremental index PIR" "$SCRIPT_DIR/t4-incremental.sh"
 run_scaled_step "t5" "T5: pin policy vs. offline optimum" "$SCRIPT_DIR/t5-pin-policy.sh"
 run_scaled_step "t6" "T6: eth_getBalance across history" "$SCRIPT_DIR/t6-eth.sh"
 run_scaled_step "t7" "T7: real-trace workload (ops mode; RRPIR_ETH_TRACE)" "$SCRIPT_DIR/t7-trace.sh"
+if [[ "$SCALE" == paper ]]; then
+    run_step "t7real" "T7: real-client modes (clock, archive; RRPIR_ETH_TRACE)" "$SCRIPT_DIR/t7-trace.sh" --mode real
+fi
 run_scaled_step "builds" "T1 builds: patch/Rewind/lazy/Answer under SSE2, AVX2 and AVX-512 builds" "$SCRIPT_DIR/build-variants.sh"
 run_step "report" "report: CSVs -> results/report/{summary.md,tables.tex}" "$SCRIPT_DIR/report.sh"
 

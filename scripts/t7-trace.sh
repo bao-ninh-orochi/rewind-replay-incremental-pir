@@ -13,11 +13,18 @@
 # Default (no --config): ops mode on frodo-16 and simple-18 (the config only
 # selects the scheme and n here; N and the layout come from the trace),
 # which finishes in seconds to a few minutes and needs about 1 GiB for the
-# week (about 180 MiB for the day). Clock mode builds a real server, so it is
-# opt-in: --mode clock|archive|all.
+# week (about 180 MiB for the day). The real-client modes build a real server
+# at the paper config (account id mod N), so they are opt-in:
+#   --mode clock    client seconds per simulated day, per strategy and Q
+#                   (first --clock-days days, Q capped by --clock-q-cap, default
+#                   1000/day, so a run stays under about 30 minutes per config)
+#   --mode archive  version-archive bytes, index size and as-of latency at
+#                   windows of 1 hour / 1 day / 1 week of blocks
+#   --mode real     clock then archive
+#   --mode all      ops, clock and archive in one invocation
 #
 # Usage:
-#   ./scripts/t7-trace.sh [--config <name>] [--mode ops|clock|archive|all]
+#   ./scripts/t7-trace.sh [--config <name>] [--mode ops|clock|archive|real|all]
 #                         [--trace <path>] [-- extra flags forwarded to the bench]
 #
 # Time prices for the time-triple columns and the second theta of the
@@ -61,12 +68,16 @@ if [[ -n "$TRACE" && -f "$TRACE" ]]; then
 else
     warn "t7: no trace file (RRPIR_ETH_TRACE='${TRACE}'); using the generated dev trace -- these rows are NOT the real workload"
 fi
-MODE_ARGS=()
-[[ -n "$MODE" ]] && MODE_ARGS=(--mode "$MODE")
+MODES=("$MODE")                       # "" = the bench's own default
+[[ "$MODE" == real ]] && MODES=(clock archive)
 
 for cfg in "${CONFIGS[@]}"; do
     is_known_config "$cfg" || die "unknown config '$cfg' (known: ${ALL_CONFIGS[*]})"
-    run_bench t7_trace "--config" "$cfg" \
-        "${TRACE_ARGS[@]+"${TRACE_ARGS[@]}"}" "${MODE_ARGS[@]+"${MODE_ARGS[@]}"}" \
-        "${EXTRA[@]+"${EXTRA[@]}"}"
+    for m in "${MODES[@]}"; do
+        MODE_ARGS=()
+        [[ -n "$m" ]] && MODE_ARGS=(--mode "$m")
+        run_bench t7_trace "--config" "$cfg" \
+            "${TRACE_ARGS[@]+"${TRACE_ARGS[@]}"}" "${MODE_ARGS[@]+"${MODE_ARGS[@]}"}" \
+            "${EXTRA[@]+"${EXTRA[@]}"}"
+    done
 done

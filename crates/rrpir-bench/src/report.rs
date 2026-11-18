@@ -1257,23 +1257,105 @@ const T7_OPS_COLUMNS: &[(&str, &str)] = &[
     ("ratio_cell_opt_ns", "ratio / per-cell OPT (time)"),
 ];
 
+const T7_CLOCK_COLUMNS: &[(&str, &str)] = &[
+    ("config", "config"),
+    ("build", "build"),
+    ("trace", "trace"),
+    ("days", "days"),
+    ("q_per_day", "Q/day"),
+    ("strategy", "strategy"),
+    ("theta", "θ"),
+    ("maintain_s_per_day", "maintain (s/day)"),
+    ("rewind_s_per_day", "rewind+recover (s/day)"),
+    ("settle_s_per_day", "settle/patch (s/day)"),
+    ("total_s_per_day", "total (s/day)"),
+    ("settled_cells", "settled cells"),
+    ("rewind_cells", "rewind cells"),
+    ("decodes_checked", "decodes checked"),
+];
+
+const T7_ARCHIVE_COLUMNS: &[(&str, &str)] = &[
+    ("config", "config"),
+    ("build", "build"),
+    ("window_label", "window"),
+    ("window_blocks", "blocks"),
+    ("entries_per_block", "entries/block"),
+    ("codec_bytes_per_block", "codec B/block"),
+    ("codec_bytes_per_entry", "codec B/changed cell"),
+    ("fixed_width_bytes_per_entry", "fixed-width B/changed cell"),
+    ("index_points", "index points"),
+    ("index_payload_bytes", "index payload (B)"),
+    ("index_rss_delta_bytes", "process RSS growth (B)"),
+    ("probe", "probe"),
+    ("probe_changes", "probe record: blocks changed"),
+    ("as_of_oldest_median_ns", "as-of, oldest (ns)"),
+    ("as_of_mid_median_ns", "as-of, middle (ns)"),
+    ("as_of_current_median_ns", "as-of, current (ns)"),
+];
+
 fn section_t7(source: &dyn CsvSource) -> Section {
     const TITLE: &str = "Real-trace workload (§9)";
-    match load(source, "t7_trace") {
+    let mut out = Section {
+        markdown: String::new(),
+        latex: String::new(),
+    };
+    let mut push = |s: Section| {
+        out.markdown.push_str(&s.markdown);
+        out.latex.push_str(&s.latex);
+    };
+    push(match load(source, "t7_trace") {
         Ok(Some(t)) => table_section(
-            "T7",
-            TITLE,
-            "Ops mode (exact counts, no LWE): one account is one record, a balance change \
-             rewrites its `k` cells (counts are per-account counters times `k`). Per-cell rows \
-             use the cancel-free model, whole-state rows net semantics; `-` = not computed \
-             (the whole-state optimum is `O(T^2)`). See `docs/t7-trace.md`.",
+            "T7a",
+            &format!("{TITLE}: policies, ops mode"),
+            "Exact counts, no LWE: one account is one record, a balance change rewrites its `k` \
+             cells (counts are per-account counters times `k`). Per-cell rows use the cancel-free \
+             model, whole-state rows net semantics; `-` = not computed (the whole-state optimum \
+             is `O(T^2)`). See `docs/t7-trace.md`.",
             "t7",
             T7_OPS_COLUMNS,
             &t,
         ),
-        Ok(None) => not_run("T7", TITLE, "t7_trace", "scripts/t7-trace.sh"),
-        Err(e) => parse_error("T7", TITLE, "t7_trace", &e),
-    }
+        Ok(None) => not_run("T7a", TITLE, "t7_trace", "scripts/t7-trace.sh"),
+        Err(e) => parse_error("T7a", TITLE, "t7_trace", &e),
+    });
+    push(match load(source, "t7_clock") {
+        Ok(Some(t)) => table_section(
+            "T7b",
+            &format!("{TITLE}: client clock"),
+            "The real client and server at a paper config, account id mod `N`; client seconds per \
+             simulated day split into maintain (`apply_transcript`), rewind (Rewind + Recover + \
+             Replay) and settle (patches; under the per-cell rule, the part of a query's time \
+             beyond the same decode on the settled client). Every decode is checked against a \
+             shadow database.",
+            "t7-clock",
+            T7_CLOCK_COLUMNS,
+            &t,
+        ),
+        Ok(None) => not_run("T7b", TITLE, "t7_clock", "scripts/t7-trace.sh --mode clock"),
+        Err(e) => parse_error("T7b", TITLE, "t7_clock", &e),
+    });
+    push(match load(source, "t7_archive") {
+        Ok(Some(t)) => table_section(
+            "T7c",
+            &format!("{TITLE}: version archive"),
+            "Bytes of the version archive per block and per changed cell, the client index's \
+             size (one stored point per changed cell; the payload is a lower bound, the RSS growth \
+             a measurement where the platform exposes it) and the as-of latency for the oldest \
+             version of each window (1 hour, 1 day, 1 week of blocks), its middle and the current \
+             version, for the record changed in the most blocks and a typical account.",
+            "t7-archive",
+            T7_ARCHIVE_COLUMNS,
+            &t,
+        ),
+        Ok(None) => not_run(
+            "T7c",
+            TITLE,
+            "t7_archive",
+            "scripts/t7-trace.sh --mode archive",
+        ),
+        Err(e) => parse_error("T7c", TITLE, "t7_archive", &e),
+    });
+    out
 }
 
 // ---------------------------------------------------------------------
@@ -1659,6 +1741,14 @@ mod tests {
         let s = section_t7(&MemorySource(&[("t7_trace", &csv)]));
         assert!(s.markdown.contains("Q/day") && s.markdown.contains("v5"));
         assert!(!s.markdown.contains("error reading"));
+        // The clock and archive tables are separate, each "not run" alone.
+        assert!(s.markdown.contains("T7b") && s.markdown.contains("T7c"));
+        assert!(s.markdown.matches("not run").count() == 2, "{}", s.markdown);
+        let cols: Vec<&str> = T7_ARCHIVE_COLUMNS.iter().map(|(n, _)| *n).collect();
+        let row: Vec<String> = (0..cols.len()).map(|i| format!("a{i}")).collect();
+        let csv = format!("{}\n{}\n", cols.join(","), row.join(","));
+        let s2 = section_t7(&MemorySource(&[("t7_archive", &csv)]));
+        assert!(s2.markdown.contains("as-of, oldest (ns)") && s2.markdown.contains("a13"));
         // A short row is an inline error, not a panic.
         let bad = section_t7(&MemorySource(&[("t7_trace", "a,b\n1\n")]));
         assert!(bad.markdown.contains("error reading"));

@@ -83,6 +83,17 @@ impl EthDiffTrace {
         &self.ids[self.offsets[b]..self.offsets[b + 1]]
     }
 
+    /// The first `n_blocks` blocks as a trace of their own (same id space).
+    pub fn prefix(&self, n_blocks: usize) -> EthDiffTrace {
+        let n = n_blocks.min(self.n_blocks());
+        EthDiffTrace {
+            first_block: self.first_block,
+            n_accounts: self.n_accounts,
+            ids: self.ids[..self.offsets[n]].to_vec(),
+            offsets: self.offsets[..=n].to_vec(),
+        }
+    }
+
     /// Account ids in the order they first appear in the trace.
     pub fn first_seen_order(&self) -> Vec<u32> {
         let mut seen = vec![false; self.n_accounts as usize];
@@ -385,6 +396,17 @@ mod tests {
             t,
             EthDiffTrace::from_blocks(26_380_600, 6, &blocks).unwrap()
         );
+    }
+
+    #[test]
+    fn prefix_keeps_the_first_blocks_and_the_id_space() {
+        let t = EthDiffTrace::from_blocks(7, 9, &[vec![0, 1], vec![2], vec![3, 4]]).unwrap();
+        let p = t.prefix(2);
+        assert_eq!(p.n_blocks(), 2);
+        assert_eq!(p.n_accounts, 9);
+        assert_eq!(p.block(1), &[2]);
+        assert_eq!(t.prefix(99), t);
+        assert_eq!(t.prefix(0).n_blocks(), 0);
     }
 
     #[test]

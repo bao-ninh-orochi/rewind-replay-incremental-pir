@@ -26,6 +26,7 @@
 //! | [`sim_rows`] | the policy-table columns T5 and T7 (ops mode) share, and the price/threshold flags |
 //! | [`staleness_build`] | [`staleness_build::GrowingStaleness`] and batch builders with exact, guaranteed entry counts (T1, F1, F2) |
 //! | [`t5_sim`] | the pure combinatorial pin-policy simulator and whole-state offline optimum (T5, T7) |
+//! | [`t7_replay`] | T7 clock/archive: one block of changed accounts as real database updates, with a shadow database |
 //! | [`throughput`] | [`throughput::answer_bytes`], the cells-vs-logical byte counts behind `Answer`'s GB/s columns |
 //! | [`workload`] | seeded synthetic records and change sets |
 //!
@@ -47,6 +48,7 @@ pub mod report;
 pub mod sim_rows;
 pub mod staleness_build;
 pub mod t5_sim;
+pub mod t7_replay;
 pub mod throughput;
 pub mod workload;
 
