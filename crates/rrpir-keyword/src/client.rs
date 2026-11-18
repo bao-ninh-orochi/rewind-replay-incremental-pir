@@ -31,6 +31,14 @@
 //!   [`KeywordClient::is_desynchronized`] and refuses every further call
 //!   except a `Rebuild` (the only item that replaces it outright, so it is
 //!   the sole way back).
+//! - **A `KeywordPending` never outlives a rebuild.** The client tracks the
+//!   rebuild `epoch` ([`KeywordItem::Rebuild`] carries it), stamps it into
+//!   every [`KeywordPending`], and every finishing method rejects a
+//!   mismatch ([`KeywordError::StaleKeywordQuery`]) before touching a
+//!   segment: the pending's bucket choice and fingerprint come from the old
+//!   KV-SCF geometry. (Each segment's own hint-epoch check additionally
+//!   rejects a pending from a different deployment, but cannot see this
+//!   one-level-up staleness when a rebuild reuses seeds and shape.)
 //! - **`Rebuild` replaces the whole client** — `TimeTravelClient::new`
 //!   pinned at the rebuild's version, one per segment — matching the paper:
 //!   time travel does not reach across a rebuild, so there is nothing to
@@ -67,6 +75,10 @@ use std::ops::RangeInclusive;
 pub struct KeywordClient<S> {
     cuckoo: CuckooParams,
     segments: Vec<TimeTravelClient<Client<S>>>,
+    /// The rebuild epoch: `0` at [`KeywordClient::new`], the epoch of the
+    /// last applied [`KeywordItem::Rebuild`] afterward. Stamped into every
+    /// [`KeywordPending`] and checked by every finishing method.
+    epoch: u32,
     /// Set if a `Block`'s transcript was rejected after one or more other
     /// segments in the same call already advanced (see the module docs).
     desynchronized: bool,
@@ -76,10 +88,10 @@ impl<S: LweScheme> KeywordClient<S> {
     /// Bootstrap from a fresh [`KeywordPublic`] (paper §7: every client
     /// starts with `F` empty in every segment, pinned at version `0`).
     pub fn new(public: &KeywordPublic<S>) -> Self {
-        Self::from_public_at(public, 0)
+        Self::from_public_at(public, 0, 0)
     }
 
-    fn from_public_at(public: &KeywordPublic<S>, version: u32) -> Self {
+    fn from_public_at(public: &KeywordPublic<S>, version: u32, epoch: u32) -> Self {
         let segments = public
             .segments
             .iter()
@@ -88,6 +100,7 @@ impl<S: LweScheme> KeywordClient<S> {
         Self {
             cuckoo: public.cuckoo,
             segments,
+            epoch,
             desynchronized: false,
         }
     }
@@ -131,9 +144,11 @@ impl<S: LweScheme> KeywordClient<S> {
     pub fn apply(&mut self, item: &KeywordItem<S>) -> Result<(), KeywordError> {
         match item {
             KeywordItem::Rebuild {
-                version, public, ..
+                version,
+                epoch,
+                public,
             } => {
-                *self = Self::from_public_at(public, *version);
+                *self = Self::from_public_at(public, *version, *epoch);
                 Ok(())
             }
             KeywordItem::Block { transcripts, .. } => {
@@ -209,14 +224,26 @@ impl<S: LweScheme> KeywordClient<S> {
         Ok(KeywordPending {
             fingerprint,
             segments,
+            epoch: self.epoch,
         })
     }
 
     /// The shared precondition for every finishing method below:
     /// desynchronization first (cheapest, and the caller should rejoin
-    /// rather than trust anything else this client reports), then arity.
-    fn check_answer_arity(&self, a: &KeywordAnswer) -> Result<(), KeywordError> {
+    /// rather than trust anything else this client reports), then the
+    /// pending's rebuild epoch, then arity.
+    fn check_answer_arity(
+        &self,
+        p: &KeywordPending,
+        a: &KeywordAnswer,
+    ) -> Result<(), KeywordError> {
         self.check_desynchronized()?;
+        if p.epoch != self.epoch {
+            return Err(KeywordError::StaleKeywordQuery {
+                issued_epoch: p.epoch,
+                current_epoch: self.epoch,
+            });
+        }
         if a.answers.len() != self.segments.len() {
             return Err(KeywordError::ArityMismatch {
                 expected: self.segments.len(),
@@ -240,7 +267,7 @@ impl<S: LweScheme> KeywordClient<S> {
         p: &KeywordPending,
         a: &KeywordAnswer,
     ) -> Result<KeywordValue, KeywordError> {
-        self.check_answer_arity(a)?;
+        self.check_answer_arity(p, a)?;
         let mut records = Vec::with_capacity(self.segments.len());
         for ((seg, pending), ans) in self.segments.iter().zip(&p.segments).zip(&a.answers) {
             records.push(seg.finish_current(pending, ans)?);
@@ -262,7 +289,7 @@ impl<S: LweScheme> KeywordClient<S> {
         a: &KeywordAnswer,
         t: u32,
     ) -> Result<KeywordValue, KeywordError> {
-        self.check_answer_arity(a)?;
+        self.check_answer_arity(p, a)?;
         let mut records = Vec::with_capacity(self.segments.len());
         for ((seg, pending), ans) in self.segments.iter().zip(&p.segments).zip(&a.answers) {
             records.push(seg.finish_as_of(pending, ans, t)?);
@@ -295,7 +322,7 @@ impl<S: LweScheme> KeywordClient<S> {
         p: &KeywordPending,
         a: &KeywordAnswer,
     ) -> Result<Vec<HistoryEntry>, KeywordError> {
-        self.check_answer_arity(a)?;
+        self.check_answer_arity(p, a)?;
 
         // One `history()` call per segment: each already does exactly one
         // Rewind+Recover internally and returns a step function (sorted,
@@ -351,6 +378,12 @@ impl<S: LweScheme> KeywordClient<S> {
     /// (identical across every segment by construction).
     pub fn reach(&self) -> RangeInclusive<u32> {
         self.segments[0].reach()
+    }
+
+    /// The rebuild epoch this client is at: `0` until a
+    /// [`KeywordItem::Rebuild`] is applied, then that item's `epoch`.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     /// The current tracked version (identical across every segment).

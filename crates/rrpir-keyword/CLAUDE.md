@@ -98,6 +98,15 @@ lib.rs       crate docs (= README.md via include_str!) + re-exports
   for `apply_block`'s return, assert every transcript in one `Block`
   shares the same `version` field, checked by
   `segments_share_version_and_pin`).
+- **A `KeywordPending` never outlives a rebuild.** `KeywordClient` tracks
+  the rebuild `epoch` (`0` at `new`, a `Rebuild` item's `epoch` after it),
+  stamps it into every `KeywordPending`, and `check_answer_arity` (the first
+  line of every finishing method) rejects a mismatch with
+  `KeywordError::StaleKeywordQuery`. Each segment's own `HintEpoch` check
+  already rejects a pending from a different deployment, but cannot see a
+  rebuild that reuses seeds and shape, while the pending's fingerprint and
+  bucket choice come from the old geometry. Regression test:
+  `tests/pending_epoch.rs`.
 - **`KeywordClient::apply`'s `Block` case pre-checks every segment's
   expected next version before applying any of them**, using only
   `Transcript::version()`/`TimeTravelClient::inner().version()` (read-only)

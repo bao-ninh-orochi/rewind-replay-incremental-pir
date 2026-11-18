@@ -87,6 +87,18 @@ pub enum KeywordError {
     /// it is replaced by a fresh [`crate::KeywordItem::Rebuild`] (the only
     /// item that does not require the segments to already agree).
     ClientDesynchronized,
+    /// A [`crate::KeywordClient`] finishing method was given a
+    /// [`crate::KeywordPending`] issued before a [`crate::KeywordItem::Rebuild`]
+    /// the client has since applied. The pending bakes in the old KV-SCF
+    /// geometry (fingerprint, candidate buckets) and the old deployment's
+    /// secrets, so it is rejected instead of decoded against the new one;
+    /// draw a fresh query.
+    StaleKeywordQuery {
+        /// The rebuild epoch the query was issued under.
+        issued_epoch: u32,
+        /// The client's epoch now.
+        current_epoch: u32,
+    },
     /// A [`crate::KeywordQuery`]/[`crate::KeywordAnswer`]/
     /// [`crate::KeywordItem::Block`]'s per-segment vector length does not
     /// match this deployment's arity `d`.
@@ -183,6 +195,13 @@ impl fmt::Display for KeywordError {
                 f,
                 "this client's segments desynchronized and are refusing further calls until rejoined"
             ),
+            Self::StaleKeywordQuery {
+                issued_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "query issued at rebuild epoch {issued_epoch} is stale: client is at epoch {current_epoch}"
+            ),
             Self::ArityMismatch { expected, got } => write!(
                 f,
                 "expected {expected} segments (this deployment's arity), got {got}"
@@ -224,6 +243,10 @@ mod tests {
             KeywordError::RebuildStillFull,
             KeywordError::ServerPoisoned,
             KeywordError::ClientDesynchronized,
+            KeywordError::StaleKeywordQuery {
+                issued_epoch: 0,
+                current_epoch: 1,
+            },
             KeywordError::ArityMismatch {
                 expected: 2,
                 got: 3,
