@@ -85,6 +85,8 @@ rrpir-uipir/src/
                 (|supp F|), apply/apply_observed(&Transcript, &bounds) (atomic),
                 record(i), records(), records_with_residue, settle(cells),
                 to_cell_deltas(), clear(); CellId, Transition
+  guard.rs      StorageGuard (cap on |supp F|), GuardCounts (opt-in, applied
+                at the end of apply_transcript)
   settle.rs     SettleRule/TouchModel (BE(theta), N1 R2), FinishCounts,
                 Finished, SettleTracker (pub(crate))
   rewind.rs     rewind, rewind_restricted (both return the multiply-add count)
@@ -188,7 +190,9 @@ matrix is **`F`**, never `ΔD`; **`n`** is the LWE dimension; the pin is
   for the cells a `SettleRule` selects), `Client::move_pin_by_patch` (which
   settles everything)/`move_pin_by_download`, or a resize/rebuild's fresh
   `Client::new`/`KeywordClient::new`, ever write a client's `hint`. No
-  query, no `apply_transcript`/`apply_batch`, and no as-of read touches it.
+  query, no `apply_batch`, no as-of read, and no `apply_transcript` (except
+  through the opt-in storage guard, `rrpir-uipir/src/guard.rs`, which settles
+  the oldest stale cells when `|supp F|` exceeds its cap) touches it.
   This is the property the whole construction exists to provide (§4).
   Every such rewrite also advances the client's `HintEpoch`, which every
   in-flight precomputed `Pending` is checked against (`PreparedQueryStale`/

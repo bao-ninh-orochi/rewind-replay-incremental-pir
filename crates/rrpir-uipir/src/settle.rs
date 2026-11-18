@@ -281,6 +281,28 @@ impl SettleTracker {
         out
     }
 
+    /// The `k` oldest live cells (fewer if fewer are live), in arrival order,
+    /// removed from the tracker like [`SettleTracker::due`]. Only meaningful
+    /// for a [`TouchModel::Full`] tracker (one queue): the storage guard
+    /// ([`crate::StorageGuard`]) keeps its own `θ = ∞` instance for this.
+    pub(crate) fn pop_oldest(&mut self, k: usize) -> Vec<CellId> {
+        let mut out = Vec::new();
+        for g in 0..self.queues.len() {
+            while out.len() < k {
+                let Some((record, cell, snap)) = self.queues[g].pop_front() else {
+                    break;
+                };
+                if self.snaps.get(&(record, cell)) != Some(&snap) {
+                    continue; // tombstone
+                }
+                self.snaps.remove(&(record, cell));
+                self.live[g] -= 1;
+                out.push(CellId { record, cell });
+            }
+        }
+        out
+    }
+
     /// A query for `index` was finished: its Rewind touched its group.
     pub(crate) fn touch(&mut self, index: u32) {
         let g = self.group_of_record(index);
