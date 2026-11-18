@@ -390,3 +390,70 @@ fn a_re_entered_cell_is_young_again() {
     assert_eq!(stale, vec![2, 5], "record 11 was oldest and is settled");
     fx.assert_invariant("re-entry");
 }
+
+/// The guard's order is the rule's queue: a cell keeps its place when its `F`
+/// entry cancels and comes back (it is still "stale since its first change"),
+/// unlike a cell that was settled.
+#[test]
+fn a_cancelled_and_returned_cell_keeps_its_place() {
+    let mut fx = fixture::<Frodo>(34);
+    fx.client
+        .set_storage_guard(Some(StorageGuard::new(5).with_low_water(4)));
+    let home5 = fx.oracle.get(5).to_vec();
+    let bump = |fx: &Fixture<Frodo>, r: u32, by: u32| Update {
+        index: r,
+        value: fx.oracle.get(r).iter().map(|&c| (c + by) % 256).collect(),
+    };
+    let b = bump(&fx, 5, 1);
+    fx.apply(&[b]); // record 5 is oldest
+    let b = bump(&fx, 11, 1);
+    fx.apply(&[b]);
+    fx.apply(&[Update {
+        index: 5,
+        value: home5,
+    }]); // 5 cancels: F holds only record 11
+    assert_eq!(fx.client.staleness().support(), 2);
+    let b = bump(&fx, 5, 2);
+    fx.apply(&[b]); // 5 returns, in its old place, before 11
+    let b = bump(&fx, 2, 1);
+    let counts = fx.apply(&[b]); // 6 > 5: settle the 2 oldest cells
+    assert_eq!((counts.runs, counts.settled_cells), (1, 2));
+    let mut stale: Vec<u32> = fx.client.staleness().records().map(|(r, _)| r).collect();
+    stale.sort_unstable();
+    assert_eq!(stale, vec![2, 11], "record 5 kept its place and is settled");
+    fx.assert_invariant("cancel and return");
+}
+
+/// A cancelled cell holds no storage: the guard retires it for free when it
+/// meets it at the front of the order (nothing to settle, no multiply-adds),
+/// and settles the oldest cells that are in `F` instead.
+#[test]
+fn the_guard_retires_cancelled_cells_and_settles_stale_ones() {
+    let mut fx = fixture::<Frodo>(35);
+    fx.client
+        .set_storage_guard(Some(StorageGuard::new(5).with_low_water(4)));
+    let home5 = fx.oracle.get(5).to_vec();
+    let bump = |fx: &Fixture<Frodo>, r: u32, by: u32| Update {
+        index: r,
+        value: fx.oracle.get(r).iter().map(|&c| (c + by) % 256).collect(),
+    };
+    let b = bump(&fx, 5, 1);
+    fx.apply(&[b]); // oldest, will cancel
+    let b = bump(&fx, 11, 1);
+    fx.apply(&[b]);
+    fx.apply(&[Update {
+        index: 5,
+        value: home5,
+    }]);
+    let b = bump(&fx, 2, 1);
+    fx.apply(&[b]);
+    assert_eq!(fx.client.staleness().support(), 4);
+    let b = bump(&fx, 7, 1);
+    let counts = fx.apply(&[b]); // 6 > 5: down to 4; record 5 is skipped
+    assert_eq!((counts.runs, counts.settled_cells), (1, 2));
+    assert_eq!(counts.settle_madds, 2 * LWE_DIM as usize, "n per cell");
+    let mut stale: Vec<u32> = fx.client.staleness().records().map(|(r, _)| r).collect();
+    stale.sort_unstable();
+    assert_eq!(stale, vec![2, 7], "record 11 was the oldest cell in F");
+    fx.assert_invariant("guard retired a cancelled cell");
+}

@@ -255,6 +255,11 @@ impl Staleness {
         }
     }
 
+    /// Is `F[record][cell]` nonzero (is the cell in `supp F`)?
+    pub(crate) fn is_stale(&self, c: CellId) -> bool {
+        self.get(c.record, c.cell) != 0
+    }
+
     /// Current `F[record][cell]`, or `0` if absent.
     fn get(&self, record: u32, cell: u32) -> i32 {
         self.by_class[self.class_of(record)]

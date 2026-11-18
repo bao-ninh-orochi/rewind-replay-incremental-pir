@@ -28,10 +28,21 @@
 //! - After the guard ran, `|supp F| ≤ low_water ≤ max_stale_cells`. The
 //!   transcript is applied first (atomically, in full), so *during* the call
 //!   the support may exceed the cap by up to one transcript.
-//! - **Order.** Cells settle in arrival order: the order in which they last
-//!   entered `F` (a change to an already stale cell keeps its place; a cell
-//!   that left `F` and re-entered starts at the back). Cells already stale
-//!   when the guard is set are ordered by `(record, cell)`.
+//! - **Order.** Cells settle in arrival order, the order of the per-cell
+//!   rule's queue ([`crate::settle`]): a cell's place is its first change
+//!   after its last settle (a change to an already stale cell keeps its
+//!   place, and so does a cell whose `F` entry cancels to zero and later
+//!   returns). A cell that was settled and changes again starts at the back.
+//!   Cells already stale when the guard is set are ordered by `(record,
+//!   cell)`.
+//! - **Cancelled cells.** A cell whose `F` entry is zero holds no storage and
+//!   has nothing to patch, so the guard *retires* it when it reaches the front
+//!   of the order: dropped for free, not counted towards the cells to settle,
+//!   and (the guard's order being its own) it starts at the back if it changes
+//!   again. The guard settles the oldest cells that are nonzero in `F`.
+//!   Memory: the guard's order holds every cell changed since the guard last
+//!   met it or it was settled, cancelled ones included, so at most one entry
+//!   per database cell.
 //! - **Cost** (reported exactly, [`GuardCounts`]): `n` multiply-adds per
 //!   settled cell plus one repair per (queued prepared pair, settled cell),
 //!   the same as [`crate::Client::settle_cells`], which does the work.
