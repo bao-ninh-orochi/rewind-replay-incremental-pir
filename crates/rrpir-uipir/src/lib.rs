@@ -14,7 +14,7 @@ pub mod staleness;
 pub mod transcript;
 
 pub use batch::Update;
-pub use client::{Client, Pending};
+pub use client::{Client, HintEpoch, Pending};
 pub use codec::{decode, encode};
 pub use error::UipirError;
 pub use policy::{

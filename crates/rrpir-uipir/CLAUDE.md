@@ -26,7 +26,8 @@ src/
   server.rs     Server<S> (params, db, version, pins, optional hint service),
                 ServerAnswer, SetupPublic<S>, GrowthEvent
   client.rs     Client<S> (params, matrix, hint, pin, version, staleness,
-                prepared queue), Pending (opaque: query() + index() only)
+                prepared queue, hint epoch), HintEpoch, Pending (opaque:
+                query() + index() only)
   policy.rs     PinPolicy, PolicyEvent, PublicStaleness, Decision; Never,
                 BreakEven, EveryBatch, BeforeEachQuery, Periodic; OpCounts
   reader.rs     trait IndexReader (+ impl for Client<S>) -- rrpir-timetravel's
@@ -40,6 +41,22 @@ src/
   than `Client::move_pin_by_patch`/`move_pin_by_download` writes
   `Client`'s `hint` field; `apply_transcript` only touches `staleness` and
   `version`. This is the property the whole construction exists to provide.
+- **A `Pending` is bound to the hint epoch it was issued under.**
+  `Client` carries a `HintEpoch` (matrix seed + monotone `generation`),
+  bumped by `move_pin_by_patch`/`move_pin_by_download` and continued by
+  `Client::replace` (a whole-deployment replacement, e.g. `rrpir-iipir`'s
+  rebuild resize); `grow_rows` and `apply_transcript` never touch it, as
+  they never touch the hint. `check_pending` runs first in every finishing
+  path (`read_at_pin`, `finish`, `finish_rewound`): a `Fresh` secret needs
+  only the seed to match (its `Recover` reads the live hint, which a
+  same-seed pin move keeps consistent with the answer's version), a
+  `Prepared` one the whole epoch (its cached `c = s·H` is tied to one hint).
+  Any new operation that rewrites `hint` or `params` must bump the epoch
+  (or replace the client through `replace`) -- otherwise an in-flight query
+  decodes a wrong record without an error whenever the lengths agree.
+  Pure row growth is safe without a bump: the hint is unchanged and the
+  old query's length no longer matches `ρ`, which `rewind_restricted`
+  rejects (test: `row_growth_keeps_the_epoch_and_length_checks_reject_old_queries`).
 - **`F = D_k − D_{t̄}` over `Z`, checked `i32`, never reduced mod `p`**
   (Remark 4.2). `Staleness::apply` validates every resulting sum stays in
   `(−p,p)` before writing any of them (atomic), and `support()` (the

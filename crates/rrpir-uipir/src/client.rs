@@ -64,7 +64,7 @@ use crate::transcript::{Transcript, bounds_of};
 use rand::CryptoRng;
 use rrpir_lwe::{
     Answer, Hint, LweScheme, PreparedQuery, PreparedState, PublicMatrix, PublicParams, Query,
-    QueryState, expand_public_matrix, expand_public_matrix_parallel, patch_hint,
+    QueryState, Seed, expand_public_matrix, expand_public_matrix_parallel, patch_hint,
     prepare as lwe_prepare, query as lwe_query, query_prepared, recover, recover_prepared,
     repair_prepared,
 };
@@ -77,6 +77,66 @@ enum PendingSecret {
     Fresh(QueryState),
     /// Drawn from the precomputed queue by [`rrpir_lwe::query_prepared`].
     Prepared(PreparedState),
+}
+
+/// The identity of the hint (and public parameters) a [`Client`] currently
+/// holds: the deployment's matrix [`Seed`] plus a monotone `generation`
+/// counter. A [`Pending`] records the epoch it was issued under and every
+/// finishing method compares it to the client's current one, so a query
+/// that was in flight while the client's hint or deployment was replaced
+/// is rejected with [`UipirError::HintEpochChanged`] instead of decoding a
+/// wrong record silently.
+///
+/// The `generation` increases by one on every event that rewrites the
+/// hint: [`Client::move_pin_by_patch`], [`Client::move_pin_by_download`]
+/// and [`Client::replace`]. Row growth ([`Client::grow_rows`]) leaves the
+/// hint unchanged and so leaves the epoch unchanged too. The `seed` tells
+/// two *different* deployments apart even when their generations
+/// coincide (e.g. two freshly built clients, both at generation `0`).
+///
+/// What each kind of secret needs from the epoch:
+///
+/// - a **`Fresh`** query's secret `s` depends only on the matrix `A`
+///   (hence the seed) -- its `Recover` reads the client's *current*
+///   hint, which after a pin move is still `A·D` for the version the
+///   answer is at -- so it survives every same-seed hint change and is
+///   rejected only when the seed differs;
+/// - a **`Prepared`** query caches `c = s·H` for the hint it was drawn
+///   against, so it needs the *whole* epoch to match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HintEpoch {
+    seed: Seed,
+    generation: u64,
+}
+
+impl HintEpoch {
+    fn new(seed: Seed) -> Self {
+        Self {
+            seed,
+            generation: 0,
+        }
+    }
+
+    /// The same deployment after its hint was rewritten.
+    fn bumped(self) -> Self {
+        Self {
+            seed: self.seed,
+            // A u64 generation cannot wrap in practice (one bump per pin
+            // move); wrapping keeps the arithmetic explicit and total.
+            generation: self.generation.wrapping_add(1),
+        }
+    }
+
+    /// The matrix seed of the deployment this epoch belongs to.
+    pub fn seed(&self) -> Seed {
+        self.seed
+    }
+
+    /// How many times the client's hint has been rewritten since this
+    /// client object was created, counting [`Client::replace`]s.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// An issued query awaiting its answer: the (public) [`Query`] to send,
@@ -93,13 +153,20 @@ enum PendingSecret {
 /// decode garbage (a leftover `s·A·F_old` term, the same shape of
 /// corruption Remark 4.2 warns about) rather than erroring. A `Fresh`
 /// pair carries no hint-derived material — its `recover` call always
-/// reads `self.hint` directly — so it is unaffected by a pin move and
-/// `pin` is not checked for it.
+/// reads `self.hint` directly — so it is unaffected by a pin move.
+///
+/// `epoch` is the client's [`HintEpoch`] at issue time. It closes the
+/// remaining gap: if the client's whole deployment was replaced
+/// ([`Client::replace`], e.g. an `rrpir-iipir` rebuild resize) while this
+/// `Pending` was in flight, even a `Fresh` secret was drawn against a
+/// matrix the client no longer holds, and when the new deployment has the
+/// same shape no length check notices -- it would decode a wrong record.
 pub struct Pending {
     query: Query,
     secret: PendingSecret,
     index: u32,
     pin: u32,
+    epoch: HintEpoch,
 }
 
 impl Pending {
@@ -123,6 +190,7 @@ pub struct Client<S> {
     version: u32,
     staleness: Staleness,
     prepared: VecDeque<PreparedQuery>,
+    epoch: HintEpoch,
 }
 
 impl<S: LweScheme> Client<S> {
@@ -152,7 +220,28 @@ impl<S: LweScheme> Client<S> {
             version: pin,
             staleness: Staleness::new(),
             prepared: VecDeque::new(),
+            epoch: HintEpoch::new(public.params.seed()),
         }
+    }
+
+    /// Replace this client's whole deployment with `public`, pinned at
+    /// `pin` -- what an `rrpir-iipir` rebuild resize does (a scheduled pin
+    /// move to a freshly built deployment, §6.3). Equivalent to
+    /// [`Client::new`] (same matrix expansion cost, `F ← ∅`, version =
+    /// `pin`, the prepared queue dropped), except that the client's
+    /// [`HintEpoch`] *continues* instead of restarting: the new epoch
+    /// carries the new seed and a strictly larger generation, so every
+    /// [`Pending`] issued before the replacement is rejected
+    /// ([`UipirError::HintEpochChanged`]) -- even one whose old and new
+    /// seeds happen to coincide.
+    pub fn replace(&mut self, public: &SetupPublic<S>, pin: u32) {
+        let epoch = HintEpoch {
+            seed: public.params.seed(),
+            generation: self.epoch.generation.wrapping_add(1),
+        };
+        let matrix = expand_public_matrix::<S>(&public.params);
+        *self = Self::from_parts(public, matrix, pin);
+        self.epoch = epoch;
     }
 
     /// `StalenessUpdate(F, trans)` (paper §4): fold `t`'s entries into
@@ -207,6 +296,7 @@ impl<S: LweScheme> Client<S> {
                 secret: PendingSecret::Prepared(state),
                 index,
                 pin: self.pin,
+                epoch: self.epoch,
             })
         } else {
             let (query, state) = lwe_query::<S, R>(&self.params, &self.matrix, index, rng)?;
@@ -215,19 +305,41 @@ impl<S: LweScheme> Client<S> {
                 secret: PendingSecret::Fresh(state),
                 index,
                 pin: self.pin,
+                epoch: self.epoch,
             })
         }
     }
 
-    /// Reject a [`Pending`] built from a precomputed pair whose cached
-    /// decode material was computed against a hint this client no longer
-    /// holds (a pin move happened while it was in flight). A `Fresh`
-    /// `Pending` is never rejected here — see [`Pending`]'s doc comment.
-    fn check_prepared_freshness(&self, p: &Pending) -> Result<(), UipirError> {
-        if matches!(p.secret, PendingSecret::Prepared(_)) && p.pin != self.pin {
+    /// Reject a [`Pending`] whose secret no longer matches this client's
+    /// hint or deployment (see [`HintEpoch`] for what each kind of secret
+    /// needs):
+    ///
+    /// - a precomputed pair issued before a pin move gets the more
+    ///   specific [`UipirError::PreparedQueryStale`];
+    /// - any other mismatch -- a different deployment (seed), or a
+    ///   precomputed pair whose hint generation changed -- is
+    ///   [`UipirError::HintEpochChanged`].
+    ///
+    /// A `Fresh` `Pending` is *not* rejected by a same-seed pin move: its
+    /// `Recover` reads the current hint, which still describes the
+    /// version the answer is at.
+    fn check_pending(&self, p: &Pending) -> Result<(), UipirError> {
+        let prepared = matches!(p.secret, PendingSecret::Prepared(_));
+        if prepared && p.pin != self.pin {
             return Err(UipirError::PreparedQueryStale {
                 issued_at_pin: p.pin,
                 current_pin: self.pin,
+            });
+        }
+        let stale = if prepared {
+            p.epoch != self.epoch
+        } else {
+            p.epoch.seed != self.epoch.seed
+        };
+        if stale {
+            return Err(UipirError::HintEpochChanged {
+                issued: p.epoch,
+                current: self.epoch,
             });
         }
         Ok(())
@@ -280,7 +392,7 @@ impl<S: LweScheme> Client<S> {
     /// growth between `query` and `finish`); otherwise any
     /// [`rrpir_lwe::recover`]/`recover_prepared` error.
     pub fn read_at_pin(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
-        self.check_prepared_freshness(p)?;
+        self.check_pending(p)?;
         self.check_answer(a)?;
         let mut ans = a.answer.clone();
         let layout = self.params.layout();
@@ -318,7 +430,7 @@ impl<S: LweScheme> Client<S> {
     ///
     /// As [`Client::read_at_pin`].
     pub fn finish_rewound(&self, p: &Pending, a: &ServerAnswer) -> Result<Vec<u32>, UipirError> {
-        self.check_prepared_freshness(p)?;
+        self.check_pending(p)?;
         self.check_answer(a)?;
         let v = self.recover_pending(p, &a.answer)?;
         Ok(replay(
@@ -370,6 +482,7 @@ impl<S: LweScheme> Client<S> {
         let repairs = self.prepared.len() * deltas.len();
         self.staleness.clear();
         self.pin = self.version;
+        self.epoch = self.epoch.bumped();
         let n = self.params.config().lwe_dim() as usize;
         Ok(n * support + repairs)
     }
@@ -396,6 +509,7 @@ impl<S: LweScheme> Client<S> {
         }
         self.hint = hint;
         self.pin = version;
+        self.epoch = self.epoch.bumped();
         self.staleness.clear();
         self.prepared.clear();
         Ok(())
@@ -456,6 +570,12 @@ impl<S: LweScheme> Client<S> {
             lwe_dim: self.params.config().lwe_dim(),
             batches_since_pin: self.version - self.pin,
         }
+    }
+
+    /// The identity of the hint this client currently holds; changes on
+    /// every pin move and every [`Client::replace`], never otherwise.
+    pub fn hint_epoch(&self) -> HintEpoch {
+        self.epoch
     }
 
     /// The deployment's public params.
@@ -550,5 +670,127 @@ mod tests {
         let ans = server.answer(pending.query()).unwrap();
         let record = client.finish(&pending, &ans).unwrap();
         assert_eq!(record, vec![3, 4]);
+    }
+
+    /// A second deployment with the same layout and contents as
+    /// [`deploy`] but a different seed.
+    fn deploy_other_seed() -> (Server<Frodo>, SetupPublic<Frodo>) {
+        let layout = Layout::new(4, 2, 1).unwrap();
+        let config = LweConfig::new(32, 8).unwrap();
+        let db = Database::from_records(layout, &[1, 2, 3, 4, 5, 6, 7, 8], 8).unwrap();
+        let setup = setup::<Frodo>(config, db, [10u8; 32]).unwrap();
+        Server::new(setup, 0)
+    }
+
+    fn is_epoch_error<T: std::fmt::Debug>(r: Result<T, UipirError>) -> bool {
+        matches!(r, Err(UipirError::HintEpochChanged { .. }))
+    }
+
+    /// Audit C1 5(a): replacing the deployment under an in-flight query
+    /// must be an error in every finishing path, for both secret kinds,
+    /// even though the new deployment has identical lengths.
+    #[test]
+    fn replace_rejects_queries_in_flight_in_every_finish_path() {
+        for prepared in [false, true] {
+            let (_server, public) = deploy();
+            let (server_b, public_b) = deploy_other_seed();
+            let mut client = Client::<Frodo>::new(&public, 0);
+            let mut rng = ChaCha20Rng::from_seed([3u8; 32]);
+            if prepared {
+                client.prepare(1, &mut rng);
+            }
+            let pending = client.query(1, &mut rng).unwrap();
+            let before = client.hint_epoch();
+
+            client.replace(&public_b, 0);
+            assert_ne!(client.hint_epoch(), before);
+            assert!(client.hint_epoch().generation() > before.generation());
+            assert_eq!(client.hint_epoch().seed(), [10u8; 32]);
+
+            let ans = server_b.answer(pending.query()).unwrap();
+            assert!(
+                is_epoch_error(client.read_at_pin(&pending, &ans)),
+                "prepared={prepared}"
+            );
+            assert!(
+                is_epoch_error(client.finish(&pending, &ans)),
+                "prepared={prepared}"
+            );
+            assert!(
+                is_epoch_error(client.finish_rewound(&pending, &ans)),
+                "prepared={prepared}"
+            );
+
+            // A query drawn after the replacement works.
+            let pending = client.query(1, &mut rng).unwrap();
+            let ans = server_b.answer(pending.query()).unwrap();
+            assert_eq!(client.finish(&pending, &ans).unwrap(), vec![3, 4]);
+        }
+    }
+
+    /// Even when the replacement deployment has the *same seed* (so the
+    /// seed identity cannot tell them apart), a precomputed query is
+    /// rejected by the generation counter: its cached `c = s·H` belongs
+    /// to the old hint.
+    #[test]
+    fn replace_with_the_same_seed_still_rejects_a_prepared_query() {
+        let (_server, public) = deploy();
+        let mut client = Client::<Frodo>::new(&public, 0);
+        let mut rng = ChaCha20Rng::from_seed([4u8; 32]);
+        client.prepare(1, &mut rng);
+        let pending = client.query(1, &mut rng).unwrap();
+        client.replace(&public, 0);
+        let (server, _) = deploy();
+        let ans = server.answer(pending.query()).unwrap();
+        assert!(is_epoch_error(client.finish(&pending, &ans)));
+    }
+
+    /// A pin move rewrites the hint, so the epoch changes; a `Fresh`
+    /// query still decodes across it (same seed: its secret depends only
+    /// on `A`), a `Prepared` one does not.
+    #[test]
+    fn pin_moves_bump_the_epoch_but_only_prepared_queries_care() {
+        let (mut server, public) = deploy();
+        let mut client = Client::<Frodo>::new(&public, 0);
+        let mut rng = ChaCha20Rng::from_seed([5u8; 32]);
+        let g0 = client.hint_epoch().generation();
+        let pending = client.query(1, &mut rng).unwrap();
+        let t = server
+            .apply_batch(&[Update {
+                index: 1,
+                value: vec![30, 40],
+            }])
+            .unwrap();
+        client.apply_transcript(&t).unwrap();
+        assert_eq!(
+            client.hint_epoch().generation(),
+            g0,
+            "a transcript never touches the hint, so never the epoch"
+        );
+        client.move_pin_by_patch().unwrap();
+        assert_eq!(client.hint_epoch().generation(), g0 + 1);
+        let ans = server.answer(pending.query()).unwrap();
+        assert_eq!(client.finish(&pending, &ans).unwrap(), vec![30, 40]);
+    }
+
+    /// Pure row growth leaves the hint, and so the epoch, unchanged. A
+    /// query issued before the growth has the old length `ρ`; the
+    /// client-side `Rewind` path rejects it with a typed length error (it
+    /// is never decoded silently).
+    #[test]
+    fn row_growth_keeps_the_epoch_and_length_checks_reject_old_queries() {
+        let (mut server, public) = deploy();
+        let mut client = Client::<Frodo>::new(&public, 0);
+        let mut rng = ChaCha20Rng::from_seed([6u8; 32]);
+        let pending = client.query(1, &mut rng).unwrap();
+        let ans = server.answer(pending.query()).unwrap();
+        let before = client.hint_epoch();
+        let event = server.grow_rows(6).unwrap();
+        client.grow_rows(&event).unwrap();
+        assert_eq!(client.hint_epoch(), before);
+        assert!(matches!(
+            client.finish(&pending, &ans),
+            Err(UipirError::LengthMismatch { what: "query", .. })
+        ));
     }
 }

@@ -86,7 +86,8 @@ rrpir-uipir/src/
   server.rs     Server<S> (params, db, version, pins, optional hint service),
                 ServerAnswer, SetupPublic<S>, GrowthEvent
   client.rs     Client<S> (params, matrix, hint, pin, version, staleness,
-                prepared queue), Pending (opaque: query() + index() only)
+                prepared queue, hint epoch), HintEpoch, Pending (opaque:
+                query() + index() only)
   policy.rs     PinPolicy, PolicyEvent, PublicStaleness, Decision; Never,
                 BreakEven, EveryBatch, BeforeEachQuery, Periodic; OpCounts
   reader.rs     trait IndexReader (+ impl for Client<S>) -- rrpir-timetravel's
@@ -170,6 +171,10 @@ matrix is **`F`**, never `ΔD`; **`n`** is the LWE dimension; the pin is
   fresh `Client::new`/`KeywordClient::new`, ever write a client's `hint`.
   No query, no `apply_transcript`/`apply_batch`, and no as-of read touches
   it. This is the property the whole construction exists to provide (§4).
+  Every such rewrite also advances the client's `HintEpoch`, which every
+  in-flight `Pending` is checked against (`HintEpochChanged`); a
+  replacement must therefore go through `Client::replace` (iipir resize) or
+  carry its own epoch (keyword `Rebuild`), never silently swap state.
 - **Transcripts are canonical.** Sorted strictly by `(record, cell)`, one
   entry per pair, every `γ` nonzero and in `(−p, p)` — enforced twice,
   independently: by construction (`NetChangeTracker`, server-side) and by

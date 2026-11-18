@@ -11,10 +11,13 @@
 //!
 //! - **A resize is a scheduled pin move (paper §6.3).** [`IncClient::apply`]
 //!   on [`StreamItem::Resize`] does not patch or download a hint into the
-//!   existing `Client` — it rebuilds one from scratch via [`Client::new`],
-//!   pinned at the resize's version (`F ← ∅`), exactly as every other
-//!   client does at the same version, so all clients agree on the new
-//!   layout without any of them needing the old one's `F`.
+//!   existing `Client` — it replaces the inner client's whole deployment in
+//!   place via [`Client::replace`] (the state [`Client::new`] would build, `F ← ∅`,
+//!   pinned at the resize's version), so all clients agree on the new
+//!   layout without any of them needing the old one's `F`. The inner
+//!   client's hint epoch keeps counting across the replacement, so a query
+//!   issued before the resize is rejected ([`UipirError::HintEpochChanged`])
+//!   when finished after it instead of decoding a wrong record.
 //! - **`IncClient` adds no query-time cost.** `query`/`finish` delegate
 //!   straight to the inner `Client`; only `finish`'s return value differs
 //!   (`Option<Vec<u32>>` instead of `Vec<u32>`), by one all-zero check.
@@ -25,7 +28,7 @@
 //! # Complexity
 //!
 //! `apply`: `O(1)` plus the delegated call's cost (a resize is a full
-//! `Client::new`, `Θ(ρn)` to expand the public matrix; a growth or a batch
+//! `Client::replace`, `Θ(ρn)` to expand the public matrix; a growth or a batch
 //! is exactly `Client::grow_rows`/`apply_transcript`'s cost). `query`/
 //! `finish`: exactly `Client::query`/`finish`'s cost, per Theorem 5.1.
 //!
@@ -61,8 +64,10 @@ impl<S: LweScheme> IncClient<S> {
     /// Fold one [`StreamItem`] from [`crate::IncServer::apply`] into this
     /// client, in the order the server produced it.
     ///
-    /// - [`StreamItem::Resize`][]: rebuild the inner client from `public`,
-    ///   pinned at `version` (a scheduled pin move, paper §6.3: `F ← ∅`).
+    /// - [`StreamItem::Resize`][]: replace the inner client's deployment
+    ///   with `public`, pinned at `version` ([`Client::replace`]; a
+    ///   scheduled pin move, paper §6.3: `F ← ∅`). Queries issued before
+    ///   it fail to finish with [`UipirError::HintEpochChanged`].
     /// - [`StreamItem::Grow`][]: [`Client::grow_rows`] — hint, pin, and `F`
     ///   unchanged (Remark 5.3).
     /// - [`StreamItem::Batch`][]: [`Client::apply_transcript`]
@@ -82,7 +87,10 @@ impl<S: LweScheme> IncClient<S> {
                         got: *version,
                     });
                 }
-                self.inner = Client::new(public, *version);
+                // In place, not `Client::new`: the inner client's hint epoch
+                // must keep counting so a query issued before the resize
+                // is rejected when finished after it.
+                self.inner.replace(public, *version);
                 Ok(())
             }
             StreamItem::Grow(event) => {

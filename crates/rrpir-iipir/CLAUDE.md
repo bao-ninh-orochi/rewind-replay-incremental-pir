@@ -68,8 +68,12 @@ src/
   `setup`, never renegotiated) and the *new* geometry
   (`rrpir_lwe::meets_budget`). `None` exists only for toy-dimension tests.
 - **A resize is a scheduled pin move (paper §6.3), not a patch.**
-  `IncClient::apply` on `StreamItem::Resize` calls `Client::new`, never
-  `move_pin_by_patch`/`move_pin_by_download` — every client ends up at
-  exactly the same fresh state regardless of what it held before.
+  `IncClient::apply` on `StreamItem::Resize` calls `Client::replace` (the
+  state `Client::new` builds, but the inner client's `HintEpoch` keeps
+  counting), never `move_pin_by_patch`/`move_pin_by_download` — every client
+  ends up at exactly the same fresh state regardless of what it held before.
+  Never `self.inner = Client::new(..)`: a restarted epoch would let a query
+  issued before the resize decode silently wrong when the new deployment has
+  the same shape (test: `tests/in_flight_resize.rs`).
 - No `unsafe`; measured code stays single-threaded, non-SIMD; every fallible
   entry point returns `Result<_, IipirError>`, never panics on caller input.
