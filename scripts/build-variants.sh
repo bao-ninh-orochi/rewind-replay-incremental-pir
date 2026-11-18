@@ -17,7 +17,7 @@
 # `baseline` exists and the script says so. All rows go to the same results
 # directory (RRPIR_RESULTS_DIR, default results/): the CSVs gain a `build`
 # column, and `report.sh` shows patch, Rewind, the lazy correction and Answer
-# per build side by side (report section T1b).
+# per build side by side (report section T1d).
 #
 # Default configs: frodo-16 and simple-18 (the memory-bound paper shapes the
 # paper's tables use) plus the cache-resident dev-frodo and dev-simple (a
@@ -110,4 +110,4 @@ for tag in "${TAGS[@]}"; do
 done
 
 [[ ${#ran[@]} -gt 0 ]] || die "no build variant ran"
-ok "build-variants: ran ${ran[*]} -> $RRPIR_RESULTS_DIR (compare with report.sh, section T1b)"
+ok "build-variants: ran ${ran[*]} -> $RRPIR_RESULTS_DIR (compare with report.sh, section T1d)"

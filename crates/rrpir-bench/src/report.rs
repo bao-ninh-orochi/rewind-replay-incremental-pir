@@ -826,21 +826,21 @@ fn pivot_builds(
     (Table::new(header, rows), cols)
 }
 
-/// T1b: patch, Rewind, the lazy correction and Answer per build (`baseline`,
+/// T1d: patch, Rewind, the lazy correction and Answer per build (`baseline`,
 /// `v3`, `v4`; `scripts/build-variants.sh`) side by side.
 fn section_builds(source: &dyn CsvSource) -> Section {
     const TITLE: &str = "Build variants: patch, Rewind, lazy, Answer (SSE2 / AVX2 / AVX-512)";
     let staleness = match load(source, "t1_staleness_ops") {
         Ok(t) => t,
-        Err(e) => return parse_error("T1b", TITLE, "t1_staleness_ops", &e),
+        Err(e) => return parse_error("T1d", TITLE, "t1_staleness_ops", &e),
     };
     let base = match load(source, "t1_lwe_ops") {
         Ok(t) => t,
-        Err(e) => return parse_error("T1b", TITLE, "t1_lwe_ops", &e),
+        Err(e) => return parse_error("T1d", TITLE, "t1_lwe_ops", &e),
     };
     if staleness.is_none() && base.is_none() {
         return not_run(
-            "T1b",
+            "T1d",
             TITLE,
             "t1_staleness_ops",
             "scripts/build-variants.sh",
@@ -851,11 +851,11 @@ fn section_builds(source: &dyn CsvSource) -> Section {
     if builds.len() < 2 {
         return Section {
             markdown: format!(
-                "### T1b — {TITLE}\n\nonly one build ({}) in the CSVs; run \
+                "### T1d — {TITLE}\n\nonly one build ({}) in the CSVs; run \
                  `scripts/build-variants.sh` for the `v3`/`v4` builds (x86-64 hosts only).\n\n",
                 builds.join(", ")
             ),
-            latex: format!("% T1b ({TITLE}): only one build in the CSVs\n\n"),
+            latex: format!("% T1d ({TITLE}): only one build in the CSVs\n\n"),
         };
     }
     let note = "One row per (config, backend, spread) at its largest staleness `c`, one column per \
@@ -873,7 +873,7 @@ fn section_builds(source: &dyn CsvSource) -> Section {
         );
         let cols_ref: Vec<(&str, &str)> =
             cols.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let s = table_section("T1b", TITLE, note, "t1b", &cols_ref, &pivot);
+        let s = table_section("T1d", TITLE, note, "t1d", &cols_ref, &pivot);
         markdown.push_str(&s.markdown);
         latex.push_str(&s.latex);
     }
@@ -882,10 +882,10 @@ fn section_builds(source: &dyn CsvSource) -> Section {
         let cols_ref: Vec<(&str, &str)> =
             cols.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let s = table_section(
-            "T1b",
+            "T1d",
             "Build variants: Answer and Recover",
             "",
-            "t1b-base",
+            "t1d-base",
             &cols_ref,
             &pivot,
         );
