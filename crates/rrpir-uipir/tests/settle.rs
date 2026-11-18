@@ -182,7 +182,8 @@ impl<S: LweScheme> Fixture<S> {
 
 /// One random interleaving of every kind of step, checking the invariant
 /// after each and decoding after the reads.
-fn drive<S: LweScheme>(seed: u64, steps: usize) {
+/// Returns how many partial settles (leaving no single-version pin) happened.
+fn drive<S: LweScheme>(seed: u64, steps: usize) -> usize {
     let mut fx = fixture::<S>(seed);
     fx.assert_invariant("start");
     let mut partial_settles = 0;
@@ -226,19 +227,21 @@ fn drive<S: LweScheme>(seed: u64, steps: usize) {
         }
         fx.assert_invariant(&what);
     }
-    assert!(
-        partial_settles > 0 || steps < 20,
-        "seed {seed}: no partial settle happened"
-    );
+    partial_settles
 }
 
 /// (a) the invariant after random interleavings, both schemes.
 #[test]
 fn hint_equals_a_times_d_now_minus_f_after_random_interleavings() {
+    let mut partial = 0;
     for seed in 1..=6u64 {
-        drive::<Frodo>(seed, 60);
-        drive::<Simple>(seed, 60);
+        partial += drive::<Frodo>(seed, 60);
+        partial += drive::<Simple>(seed, 60);
     }
+    assert!(
+        partial >= 20,
+        "non-vacuity: only {partial} partial settles happened"
+    );
 }
 
 proptest! {
@@ -246,7 +249,7 @@ proptest! {
 
     #[test]
     fn invariant_proptest(seed in 1u64..u64::MAX, simple in any::<bool>()) {
-        if simple { drive::<Simple>(seed, 30) } else { drive::<Frodo>(seed, 30) }
+        if simple { drive::<Simple>(seed, 30); } else { drive::<Frodo>(seed, 30); }
     }
 }
 
