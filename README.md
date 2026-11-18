@@ -88,7 +88,7 @@ rewind-replay-incremental-pir/
     bench-machine.md       the machine the dev-scale benchmark numbers were run on
   scripts/    lib.sh smoke.sh bench.sh n0-constants.sh t1-costs.sh f1-epoch.sh
               f2-staleness.sh t3-timetravel.sh t4-incremental.sh t5-pin-policy.sh
-              t6-eth.sh report.sh reproduce-all.sh machine-info.sh
+              t6-eth.sh t7-trace.sh build-variants.sh report.sh reproduce-all.sh machine-info.sh
   results/    (git-ignored benchmark output)
 ```
 

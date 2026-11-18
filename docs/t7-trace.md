@@ -83,6 +83,45 @@ maintenance is excluded (common to every schedule that keeps `F`).
 trace and is skipped on the week unless the limit is raised (about 26 minutes per price
 triple). Semantics: whole-state rows net, per-cell rows cancel-free (identical here).
 
-## Clock mode and archive
+## Clock mode (`--mode clock`, CSV `results/t7_clock.csv`)
 
-See the bench's module docs and the sections below once they exist.
+The real client and server at a paper config (`--config`), **account id mod `N`** with `N`
+the config's record count (so ids beyond it fold onto records), records of the config's width,
+a balance change bumping the record's first `k` cells (each to `(old + 1) mod p`, so every
+change is real). Strategies: `eager-direct` (prior work written directly: entries straight to
+`patch_hint`, no `F`), `never`, `whole-be` (the shipped `BreakEven`) and `per-cell-be` at
+`theta = n` and `--theta`/derived from the time prices. `Q` per day over the first
+`--clock-days` (default 1) days; grid points above `--clock-q-cap` (default 1000/day) are
+skipped, so a run stays under about 30 minutes per config: every query is precomputed once,
+untimed (`Query` plus the server's `Answer`, in two passes: one with `Client` pendings, one
+with bare query states for the direct patcher), then each strategy runs once. A
+64 MiB cache-eviction pass precedes every timed decode, as in F1.
+
+Reported per `(Q, strategy)`: the exact counts (`maintain_entries`, `rewind_cells`,
+`settled_cells`, `settle_madds`, `pin_moves`, `decodes_checked`) and client seconds split into
+`maintain_s` (`apply_transcript`), `rewind_s` (Rewind + Recover + Replay) and `settle_s`
+(patches). Under the per-cell rule a query's `finish_counted` time includes its settles, which
+the library does not time separately; the split repeats the decode on the settled client (after
+another eviction pass) and attributes that time to rewind and the remainder to settle.
+Seconds per simulated day divide by the simulated days. **Every decode is checked against a
+shadow database** the bench updates itself (never read from the server), and the bench aborts on a
+mismatch before any row is written for that strategy.
+
+## Archive (`--mode archive`, CSV `results/t7_archive.csv`)
+
+The trace through a real server and a real `TimeTravelClient`, on the same shape as clock mode.
+At windows of 1 hour, 1 day and 1 week (300 / 7,200 / 50,400 blocks; `--archive-blocks`
+limits the replay, default a week) it reports: the version archive's cumulative codec bytes, per
+block and per changed cell, and the fixed-width alternative; the client index's size
+(`index_points`, one stored point per changed cell; `index_payload_bytes`, 8 bytes per point,
+a lower bound that omits hash-map overhead; `index_rss_delta_bytes`, the measured growth of the
+process's resident set since the start of the replay, where the platform exposes it, `-`
+otherwise); and the as-of latency (`finish_as_of`, calibrated `measure`) for the oldest version
+of the window, its middle and the current version, for two probe records (`hot`: the record
+changed in the most blocks, the worst case for the per-cell lookup; `typical`: the record of the
+account in the middle of the first-seen order). Each as-of decode is checked against the probe
+record's own history, kept outside the server.
+
+The memory of a week is the point of this mode: about 222 million changed cells for
+`simple-18`, a few GiB of index. Run it on the cloud VM; a day (`--archive-blocks 7200`) fits a
+laptop (measured with a dev shape: 25.5 M entries in 5 s and about 500 MiB).
