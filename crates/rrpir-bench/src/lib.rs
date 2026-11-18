@@ -20,6 +20,7 @@
 //! | [`mod@env`] | [`env::RunMeta`], the `git_commit`/`machine` provenance columns |
 //! | [`error`] | [`BenchError`] |
 //! | [`eth_trace`] | [`eth_trace::parse_trace_comparisons`], the CANS-deployment comparison columns of the T6 mainnet trace |
+//! | [`ethdiff`] | the `ETHDIFF1` balance-change trace of T7: loader, dev generator, query schedule, event list |
 //! | [`measure`] | [`measure::measure`]/[`measure::Stats`], the warm-up-then-repeat timing harness |
 //! | [`report`] | [`report::build_report`], the CSV-to-Markdown/LaTeX report generator (ID → table map: `docs/paper-numbers.md`) |
 //! | [`sim_rows`] | the policy-table columns T5 and T7 (ops mode) share, and the price/threshold flags |
@@ -40,6 +41,7 @@ pub mod csv;
 pub mod env;
 pub mod error;
 pub mod eth_trace;
+pub mod ethdiff;
 pub mod measure;
 pub mod report;
 pub mod sim_rows;
