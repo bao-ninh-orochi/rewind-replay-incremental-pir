@@ -28,18 +28,20 @@
 //!
 //! # Design / architecture
 //!
-//! `PreparedQuery` stores `(s, e, b0=sA+e, c=s·H)`. Storing `e` alongside
-//! `b0` (rather than only `b0`) is what makes [`repair_prepared`] cheap:
-//! after [`crate::patch_hint`] moves `H[:,x]` by `γ·A[:,row(j)]`, the
-//! matching change to `c[x] = s·H[:,x]` is `γ·(s·A^T[row(j)])`, and
-//! `s·A^T[row(j)] = b0[row(j)] - e[row(j)]` exactly (since `b0 = sA+e`) —
-//! an `O(1)` lookup instead of an `O(n)` dot product.
+//! `PreparedQuery` stores `(sA, b0=sA+e+…, c=s·H)` — `sA` *instead of* `e`
+//! (same size; `e` is recoverable as `b0 − sA` and is never needed). Storing
+//! `sA` is what makes [`repair_prepared`] cheap: after
+//! [`crate::patch_hint`] moves `H[:,x]` by `γ·A[:,row(j)]`, the matching
+//! change to `c[x] = s·H[:,x]` is `γ·(s·A^T[row(j)]) = γ·sA[row(j)]` — an
+//! `O(1)` lookup instead of an `O(n)` dot product. It is also exactly the
+//! vector the lazy, secret-side correction needs ([`recover_prepared_lazy`],
+//! audit E1: subtract `(sA)·F` instead of rewinding the answer).
 //!
-//! `query_prepared` consumes a `PreparedQuery` **by value**: once issued,
-//! its `s`/`e`/`b0` are no longer needed (only `c` and the target index
-//! are, for [`recover_prepared`]), so they are dropped rather than kept
-//! alive — the resulting [`PreparedState`] is smaller than the
-//! `PreparedQuery` it came from.
+//! `query_prepared` consumes a `PreparedQuery` **by value** and moves `sA`
+//! and `c` into the [`PreparedState`] (`O(1)`, no copy); `b0` becomes the
+//! public query. The state therefore carries `ρ` more words than before
+//! (`sA`), the price of the lazy form and of repairing an in-hand state
+//! ([`repair_prepared_state`]).
 //!
 //! # Complexity
 //!
@@ -58,29 +60,32 @@ use crate::arith;
 use crate::error::LweError;
 use crate::matvec::column_dot_accumulate;
 use crate::patch::CellDelta;
-use crate::pir::{Answer, Hint, PublicMatrix, PublicParams, Query, expand_query_vector};
+use crate::pir::{
+    Answer, Hint, PublicMatrix, PublicParams, Query, expand_query_vector, subtract_secret_side,
+};
 use crate::scheme::LweScheme;
 
 /// A precomputed query, not yet bound to a record index.
 ///
-/// Holds `e` (needed to cheaply repair `c` after a hint patch — see the
-/// module docs) alongside the two products `b0=sA+e` and `c=s·H` that make
-/// issuing and decoding cheap. The secret `s` itself is used only to
-/// compute `b0`/`c` in [`prepare`] and is not retained: every later
-/// operation (`query_prepared`, `recover_prepared`, `repair_prepared`)
-/// needs only `e`, `b0`, and `c`.
+/// Holds `sA` (needed to cheaply repair `c` after a hint patch, and by the
+/// lazy decode — see the module docs) alongside the two products `b0=sA+e`
+/// and `c=s·H` that make issuing and decoding cheap. The secret `s` itself
+/// is used only to compute `b0`/`c`/`sA` in [`prepare`] and is not
+/// retained, nor is `e`: every later operation needs only `sA`, `b0`, `c`.
 #[derive(Clone, Debug)]
 pub struct PreparedQuery {
-    error: Vec<u32>,
+    sa: Vec<u32>,
     b0: Vec<u32>,
     c: Vec<u32>,
 }
 
 /// The state [`query_prepared`] produces: the decode material `c` for the
-/// slot that was just issued, and the index it was bound to.
+/// slot that was just issued, `sA` (for the lazy decode and for repairing
+/// this state after a hint patch), and the index it was bound to.
 #[derive(Clone, Debug)]
 pub struct PreparedState {
     c: Vec<u32>,
+    sa: Vec<u32>,
     index: u32,
 }
 
@@ -105,18 +110,23 @@ pub fn prepare<S: LweScheme, R: rand::CryptoRng + ?Sized>(
     S::sample_error(rng, &mut error);
 
     let b0 = expand_query_vector(a, &secret, &error);
+    // sA = b0 - e, exact in Z_q.
+    let sa: Vec<u32> = b0
+        .iter()
+        .zip(&error)
+        .map(|(b, e)| b.wrapping_sub(*e))
+        .collect();
     let mut c = vec![0u32; hint.cols() as usize];
     // `hint.as_slice()` is column-major (S9): `ω` columns of `n` entries,
     // exactly `column_dot_accumulate`'s shape, with one column per `c[j]`.
     column_dot_accumulate(&mut c, hint.as_slice(), &secret);
 
-    PreparedQuery { error, b0, c }
+    PreparedQuery { sa, b0, c }
 }
 
 /// Bind a [`PreparedQuery`] to record `index`: `qu = b0 + Δ·u_{row(i)}`,
-/// an `O(1)` write. Consumes `prepared` — its `e` is no longer needed once
-/// issued (only `c` and the target index carry over, into
-/// [`PreparedState`]).
+/// an `O(1)` write. Consumes `prepared`: `c` and `sA` move into the
+/// [`PreparedState`] and `b0` becomes the query, so nothing is copied.
 ///
 /// # Errors
 ///
@@ -134,10 +144,10 @@ pub fn query_prepared<S: LweScheme>(
             bound: num_records,
         });
     }
-    let PreparedQuery { mut b0, c, .. } = prepared;
+    let PreparedQuery { sa, mut b0, c } = prepared;
     let row = params.layout().row(index) as usize;
     b0[row] = b0[row].wrapping_add(params.config().delta());
-    Ok((Query { qu: b0 }, PreparedState { c, index }))
+    Ok((Query { qu: b0 }, PreparedState { c, sa, index }))
 }
 
 /// Decode an answer using a [`PreparedState`]'s cached `c`: `v =
@@ -219,10 +229,85 @@ pub fn repair_prepared<S: LweScheme>(
         }
         let row = params.layout().row(d.record) as usize;
         let col = params.layout().col(d.record, d.cell) as usize;
-        // sA^T[row] = b0[row] - e[row], exact since b0 = sA + e.
-        let clean = prepared.b0[row].wrapping_sub(prepared.error[row]);
-        prepared.c[col] = prepared.c[col].wrapping_add(clean.wrapping_mul(d.delta as u32));
+        // s·A^T[row] = sA[row], stored exactly.
+        prepared.c[col] =
+            prepared.c[col].wrapping_add(prepared.sa[row].wrapping_mul(d.delta as u32));
     }
+}
+
+/// [`repair_prepared`] for a [`PreparedState`] that was already issued —
+/// the one a client holds while its query is in flight. A client that
+/// settles cells into its hint between issuing a query and finishing it
+/// (the per-cell rule settles *before* the `Rewind` of the query it is
+/// about to finish) uses this to keep that one state in step.
+///
+/// Same constraints and complexity as [`repair_prepared`].
+pub fn repair_prepared_state<S: LweScheme>(
+    params: &PublicParams<S>,
+    state: &mut PreparedState,
+    deltas: &[CellDelta],
+) {
+    for d in deltas {
+        if d.delta == 0 {
+            continue;
+        }
+        let row = params.layout().row(d.record) as usize;
+        let col = params.layout().col(d.record, d.cell) as usize;
+        state.c[col] = state.c[col].wrapping_add(state.sa[row].wrapping_mul(d.delta as u32));
+    }
+}
+
+/// [`crate::recover_lazy`] for a precomputed query: `v = ⌊(ans − c −
+/// (sA)·F)[cols(i)]⌉_p`, which is `D_k[i]` itself (no `Rewind`, no
+/// `Replay`) when `c = s·H` was computed against (or repaired to) a hint
+/// `H = A·(D_k − F)`. Returns the record and the number of multiply-adds
+/// spent on the correction. Same inputs and errors as
+/// [`crate::recover_lazy`] and [`recover_prepared`].
+///
+/// # Complexity
+///
+/// `Θ(w)` plus one multiply-add per stale cell in `cols(i)`.
+pub fn recover_prepared_lazy<S: LweScheme, I: IntoIterator<Item = CellDelta>>(
+    params: &PublicParams<S>,
+    st: &PreparedState,
+    ans: &Answer,
+    stale: I,
+) -> Result<(Vec<u32>, usize), LweError> {
+    let num_records = params.layout().num_records();
+    if st.index >= num_records {
+        return Err(LweError::IndexOutOfRange {
+            what: "record index",
+            index: st.index,
+            bound: num_records,
+        });
+    }
+    let cols = params.layout().cols() as usize;
+    if st.c.len() != cols {
+        return Err(LweError::VectorLengthMismatch {
+            what: "prepared decode material",
+            expected: cols,
+            got: st.c.len(),
+        });
+    }
+    if ans.as_slice().len() != cols {
+        return Err(LweError::VectorLengthMismatch {
+            what: "answer",
+            expected: cols,
+            got: ans.as_slice().len(),
+        });
+    }
+    let cols_range = params.layout().record_cols(st.index);
+    let window = cols_range.start as usize..cols_range.end as usize;
+    let mut y: Vec<u32> = window
+        .clone()
+        .map(|x| ans.as_slice()[x].wrapping_sub(st.c[x]))
+        .collect();
+    let multiply_adds = subtract_secret_side(params, &st.sa, &window, &mut y, stale)?;
+    let pb = params.config().plaintext_bits();
+    Ok((
+        y.into_iter().map(|v| arith::round_q_to_p(v, pb)).collect(),
+        multiply_adds,
+    ))
 }
 
 // Also tested in `crates/rrpir-lwe/tests/prepared.rs` (behavioral
