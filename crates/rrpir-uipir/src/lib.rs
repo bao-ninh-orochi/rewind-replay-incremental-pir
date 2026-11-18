@@ -25,5 +25,5 @@ pub use reader::{IndexClient, IndexReader};
 pub use replay::replay;
 pub use rewind::{rewind, rewind_restricted};
 pub use server::{GrowthEvent, Server, ServerAnswer, SetupPublic};
-pub use staleness::Staleness;
+pub use staleness::{CellId, Staleness, Transition};
 pub use transcript::{Transcript, TranscriptBounds, entry_bits};

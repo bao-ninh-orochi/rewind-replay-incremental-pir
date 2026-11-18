@@ -37,17 +37,17 @@
 //! # Complexity
 //!
 //! [`rewind`]: `Θ(|supp F|)` multiply-adds in `Z_q`, plus `O(|supp F|)` to
-//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)` multiply-adds,
-//! plus one pass over *every* record of `F` to find them — the loop below
-//! skips a non-matching residue with an `O(1)` check rather than an
-//! `O(1)`-to-*reach* one, so its total cost is `O(|supp F ∩ cols(i)|) +
-//! O(records(F))`, not `Θ(|supp F ∩ cols(i)|)` alone (S8 finding F-A3: a
-//! bench that priced this column as "per changed cell" using the op count
-//! this function returns, rather than the total staleness `c`, silently
-//! mixed in that scan cost). Indexing `F` by residue class, so the scan
-//! itself could skip non-matching records instead of visiting and
-//! rejecting them, is a possible future optimization — not implemented
-//! here.
+//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)` multiply-adds
+//! plus, when `f` is indexed by the layout's `ℓ`
+//! ([`Staleness::with_residue_classes`], which every [`crate::Client`]
+//! does), a walk over only the records of residue `i mod ℓ`: `O(|supp F ∩
+//! cols(i)|)` in total. (An `F` built with [`Staleness::new`] has one
+//! class, so there it is `O(|supp F ∩ cols(i)|) + O(records(F))`, the cost
+//! earlier versions of this module documented — S8 finding F-A3: a bench
+//! that priced the column as "per changed cell" from the op count, rather
+//! than from the total staleness `c`, silently mixed that scan in.) Both
+//! variants return the same multiply-add count and write the same cells as
+//! before; only the walk is shorter.
 //!
 //! # Related files
 //!
@@ -184,10 +184,7 @@ pub fn rewind_restricted(
     let ell = layout.records_per_row();
     let residue = index % ell;
     let mut multiply_adds = 0usize;
-    for (record, cells) in f.records() {
-        if record % ell != residue {
-            continue;
-        }
+    for (record, cells) in f.records_with_residue(ell, residue) {
         if record >= layout.num_records() {
             return Err(UipirError::RecordIndexOutOfRange {
                 index: record,
