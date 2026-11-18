@@ -10,6 +10,7 @@ pub mod reader;
 pub mod replay;
 pub mod rewind;
 pub mod server;
+pub mod settle;
 pub mod staleness;
 pub mod transcript;
 
@@ -25,5 +26,6 @@ pub use reader::{IndexClient, IndexReader};
 pub use replay::replay;
 pub use rewind::{rewind, rewind_restricted};
 pub use server::{GrowthEvent, Server, ServerAnswer, SetupPublic};
-pub use staleness::Staleness;
+pub use settle::{FinishCounts, Finished, SettleRule, THETA_NEVER, TouchModel};
+pub use staleness::{CellId, Staleness, Transition};
 pub use transcript::{Transcript, TranscriptBounds, entry_bits};

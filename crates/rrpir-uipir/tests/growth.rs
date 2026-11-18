@@ -44,7 +44,7 @@ fn grow_rows_keeps_hint_and_decodes_new_rows() {
         "growth must not change the hint: A·D only gained rows of zeros"
     );
     assert_eq!(client.version(), 0);
-    assert_eq!(client.pin(), 0);
+    assert_eq!(client.pin(), Some(0));
 
     let mut rng = ChaCha20Rng::from_seed([14u8; 32]);
 

@@ -44,8 +44,8 @@ use crate::server::{LayoutEvent, StreamItem};
 use rand::CryptoRng;
 use rrpir_lwe::{Hint, LweScheme};
 use rrpir_uipir::{
-    Client, IndexClient, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness, Transcript,
-    UipirError,
+    CellId, Client, IndexClient, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness,
+    Transcript, UipirError,
 };
 
 /// The client side of an IIPIR deployment: a `rrpir-uipir` [`Client`] plus
@@ -149,6 +149,33 @@ impl<S: LweScheme> IncClient<S> {
         Ok(crate::decode_bottom(v))
     }
 
+    /// The lazy, secret-side decode ([`Client::read_current_lazy`]), then
+    /// the `⊥` decode: the current record without `Rewind` or `Replay`.
+    /// Equals [`IncClient::finish`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::read_current_lazy`].
+    pub fn finish_lazy(
+        &self,
+        p: &Pending,
+        a: &ServerAnswer,
+    ) -> Result<Option<Vec<u32>>, IipirError> {
+        let v = self.inner.read_current_lazy(p, a)?;
+        Ok(crate::decode_bottom(v))
+    }
+
+    /// Settle the named stale slots' cells into the hint
+    /// ([`Client::settle_cells`]); returns the multiply-adds spent. Slots
+    /// are records of the inner UIPIR, so cells are named `(slot, κ)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::settle_cells`].
+    pub fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, IipirError> {
+        Ok(self.inner.settle_cells(cells)?)
+    }
+
     /// Like [`IncClient::finish`], but for an answer the server already
     /// rewound ([`crate::IncServer::answer_rewound`]): `Recover + Replay`
     /// only, then the `⊥` decode.
@@ -201,6 +228,10 @@ impl<S: LweScheme> IndexClient for IncClient<S> {
         self.inner.move_pin_by_patch()
     }
 
+    fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, UipirError> {
+        self.inner.settle_cells(cells)
+    }
+
     fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
         self.inner.move_pin_by_download(hint, version)
     }
@@ -230,7 +261,7 @@ impl<S: LweScheme> IndexReader for IncClient<S> {
         self.inner.version()
     }
 
-    fn pin(&self) -> u32 {
+    fn pin(&self) -> Option<u32> {
         self.inner.pin()
     }
 

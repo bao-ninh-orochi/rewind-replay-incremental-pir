@@ -65,7 +65,7 @@ use crate::wire::{
 use rand::CryptoRng;
 use rrpir_lwe::LweScheme;
 use rrpir_timetravel::TimeTravelClient;
-use rrpir_uipir::{Client, UipirError};
+use rrpir_uipir::{CellId, Client, Staleness, UipirError};
 use segmented_cuckoo::{CuckooParams, unpack_slot_cells};
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
@@ -391,9 +391,56 @@ impl<S: LweScheme> KeywordClient<S> {
         self.segments[0].inner().version()
     }
 
-    /// The current pin `t̄` (identical across every segment).
-    pub fn pin(&self) -> u32 {
-        self.segments[0].inner().pin()
+    /// The current pin `t̄`: `Some(t̄)` while every segment's hint describes
+    /// the same single version (always, unless cells were settled
+    /// individually with [`KeywordClient::settle_cells`] and some are still
+    /// stale), else `None`.
+    pub fn pin(&self) -> Option<u32> {
+        let first = self.segments[0].inner().pin()?;
+        self.segments
+            .iter()
+            .all(|s| s.inner().pin() == Some(first))
+            .then_some(first)
+    }
+
+    /// Settle the named stale cells of segment `segment` into its hint
+    /// ([`TimeTravelClient::settle_cells`]); returns the multiply-adds
+    /// spent. Cells are named in the segment's own index space
+    /// `(bucket, κ)`. Every reading method keeps decoding exactly: as-of
+    /// reads use each segment's `F` and the archive suffix, never a pin.
+    /// Sends nothing; segments may be settled independently.
+    ///
+    /// # Errors
+    ///
+    /// [`KeywordError::ClientDesynchronized`] as for every call;
+    /// [`KeywordError::SegmentOutOfRange`] if `segment >= d`; otherwise a
+    /// wrapped time-travel/UIPIR error.
+    pub fn settle_cells(
+        &mut self,
+        segment: usize,
+        cells: &[CellId],
+    ) -> Result<usize, KeywordError> {
+        self.check_desynchronized()?;
+        let arity = self.segments.len();
+        let seg = self
+            .segments
+            .get_mut(segment)
+            .ok_or(KeywordError::SegmentOutOfRange { segment, arity })?;
+        Ok(seg.settle_cells(cells)?)
+    }
+
+    /// Segment `segment`'s live staleness `F` (what its next settle
+    /// chooses from).
+    ///
+    /// # Errors
+    ///
+    /// [`KeywordError::SegmentOutOfRange`] if `segment >= d`.
+    pub fn segment_staleness(&self, segment: usize) -> Result<&Staleness, KeywordError> {
+        let arity = self.segments.len();
+        self.segments
+            .get(segment)
+            .map(|s| s.inner().staleness())
+            .ok_or(KeywordError::SegmentOutOfRange { segment, arity })
     }
 
     /// This deployment's KV-SCF geometry.

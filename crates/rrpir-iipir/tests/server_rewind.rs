@@ -103,7 +103,7 @@ fn rebuild_drops_tracked_pins_and_append_rows_keeps_them() {
                 // tracking a pin at its own version) and the server tracks
                 // that new pin.
                 client.inner_mut().move_pin_by_patch().unwrap();
-                let pin = client.inner().pin();
+                let pin = client.inner().pin().unwrap();
                 assert_eq!(pin, server.version());
                 server.track_pin(pin).unwrap();
                 let pending = client.query(1, &mut rng).unwrap();

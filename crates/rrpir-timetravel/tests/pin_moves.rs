@@ -54,7 +54,7 @@ fn moved_pin_reads_backward() {
         }
         assert_eq!(
             tt.inner().pin(),
-            before_move,
+            Some(before_move),
             "by_download={by_download}: the pin must have actually moved forward"
         );
 
@@ -75,7 +75,7 @@ fn moved_pin_reads_backward() {
         // Every retained version, including several strictly before the
         // (now moved-forward) pin, must still replay correctly backward.
         assert!(
-            *tt.reach().start() < tt.inner().pin(),
+            Some(*tt.reach().start()) < tt.inner().pin(),
             "by_download={by_download}: sanity -- some retained version predates the pin"
         );
         for t in *tt.reach().start()..=*tt.reach().end() {
@@ -83,7 +83,7 @@ fn moved_pin_reads_backward() {
             assert_eq!(
                 got,
                 oracle.at(t, 1),
-                "by_download={by_download} t={t} pin={}",
+                "by_download={by_download} t={t} pin={:?}",
                 tt.inner().pin()
             );
         }

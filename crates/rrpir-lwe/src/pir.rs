@@ -78,6 +78,7 @@ use crate::layout::Layout;
 use crate::matvec::{column_dot_accumulate, matvec_accumulate};
 use crate::noise;
 use crate::parallel;
+use crate::patch::CellDelta;
 use crate::sampler;
 use crate::scheme::LweScheme;
 use std::marker::PhantomData;
@@ -465,9 +466,17 @@ impl Query {
 
 /// The client-held secret state `st = (s, i)` a [`query`] produces and the
 /// matching [`recover`] consumes. Never put on the wire.
+///
+/// Besides `s` it keeps `sA` (length `ρ`, the query *without* its error
+/// and without the `Δ·u_{row(i)}` term): [`recover_lazy`] needs it to apply
+/// the staleness correction on the secret side, `(sA)·F`, instead of
+/// rewinding the answer with the public `qu·F` (audit E1). It costs `ρ`
+/// words and `ρ` wrapping subtractions at [`query`] time, against the
+/// `Θ(ρ·n)` the query already spends. Like `s`, it is secret.
 #[derive(Clone, Debug)]
 pub struct QueryState {
     secret: Vec<u32>,
+    sa: Vec<u32>,
     index: u32,
 }
 
@@ -734,10 +743,16 @@ pub fn query<S: LweScheme, R: rand::CryptoRng + ?Sized>(
     S::sample_error(rng, &mut error);
 
     let mut qu = expand_query_vector(a, &secret, &error);
+    // sA = (sA + e) - e, exact in Z_q; kept for `recover_lazy`.
+    let sa: Vec<u32> = qu
+        .iter()
+        .zip(&error)
+        .map(|(b, e)| b.wrapping_sub(*e))
+        .collect();
     let row = params.layout().row(index) as usize;
     qu[row] = qu[row].wrapping_add(params.config().delta());
 
-    Ok((Query { qu }, QueryState { secret, index }))
+    Ok((Query { qu }, QueryState { secret, sa, index }))
 }
 
 /// `Answer(qu,D) → ans = qu·D` (paper Fig. 3). Needs no scheme or public
@@ -790,6 +805,61 @@ pub fn recover<S: LweScheme>(
     st: &QueryState,
     ans: &Answer,
 ) -> Result<Vec<u32>, LweError> {
+    let (y, _) = unrounded_window(params, hint, st, ans)?;
+    let pb = params.config().plaintext_bits();
+    Ok(y.into_iter().map(|v| arith::round_q_to_p(v, pb)).collect())
+}
+
+/// `Recover` with the staleness correction moved to the secret side: the
+/// *lazy* form of `Rewind + Recover + Replay` (audit E1, paper §4's
+/// "second form of the correction").
+///
+/// With `qu = sA + e + Δ·u_{row(i)}`, `ans' = qu·D_k` and a hint
+/// `H = A·(D_k − F)`,
+/// `ans' − s·H − (sA)·F = e·D_k + Δ·D_k[i]`, so subtracting `γ·(sA)[row(j)]`
+/// from column `col(j,κ)` for every stale cell `(j,κ,γ)` of `F` and
+/// rounding yields `D_k[i]` itself: **no `Rewind` and no `Replay`**. The
+/// noise term is `e·D_k` (cells in `[0,p)`), the same bound as the
+/// `Rewind` form's `e·(D_k − F)`.
+///
+/// `stale` is the client's staleness as [`CellDelta`]s. Entries whose
+/// column lies outside `cols(i)` are ignored (an `O(1)` check each), so a
+/// caller may pass all of `F`; a caller that already restricts to
+/// `cols(i)` pays only for those. Returns the decoded record and the number
+/// of multiply-adds spent on the correction (one per stale cell in
+/// `cols(i)`, on top of `Recover`'s `n·w`).
+///
+/// # Errors
+///
+/// As [`recover`]; additionally [`LweError::VectorLengthMismatch`] if
+/// `st`'s `sA` does not have `params.layout().rows()` entries (a query
+/// drawn before a row growth) and [`LweError::IndexOutOfRange`] if a stale
+/// cell lies outside `params`'s layout.
+///
+/// # Complexity
+///
+/// `Θ(n·w)` plus one multiply-add per stale cell in `cols(i)`.
+pub fn recover_lazy<S: LweScheme, I: IntoIterator<Item = CellDelta>>(
+    params: &PublicParams<S>,
+    hint: &Hint,
+    st: &QueryState,
+    ans: &Answer,
+    stale: I,
+) -> Result<(Vec<u32>, usize), LweError> {
+    let (mut y, window) = unrounded_window(params, hint, st, ans)?;
+    let multiply_adds = subtract_secret_side(params, &st.sa, &window, &mut y, stale)?;
+    let pb = params.config().plaintext_bits();
+    let record = y.into_iter().map(|v| arith::round_q_to_p(v, pb)).collect();
+    Ok((record, multiply_adds))
+}
+
+/// `(ans − s·H)[cols(i)]` before rounding, and the window `cols(i)`.
+fn unrounded_window<S: LweScheme>(
+    params: &PublicParams<S>,
+    hint: &Hint,
+    st: &QueryState,
+    ans: &Answer,
+) -> Result<(Vec<u32>, std::ops::Range<usize>), LweError> {
     let num_records = params.layout().num_records();
     if st.index >= num_records {
         return Err(LweError::IndexOutOfRange {
@@ -827,9 +897,54 @@ pub fn recover<S: LweScheme>(
         &hint.as_slice()[window.start * n..window.end * n],
         &neg_secret,
     );
+    Ok((y, window))
+}
 
-    let pb = params.config().plaintext_bits();
-    Ok(y.into_iter().map(|v| arith::round_q_to_p(v, pb)).collect())
+/// `y[col - window.start] -= γ·sa[row(j)]` for every stale cell whose
+/// column lies in `window`; returns how many cells that was. Shared by
+/// [`recover_lazy`] and `prepared::recover_prepared_lazy`.
+pub(crate) fn subtract_secret_side<S: LweScheme, I: IntoIterator<Item = CellDelta>>(
+    params: &PublicParams<S>,
+    sa: &[u32],
+    window: &std::ops::Range<usize>,
+    y: &mut [u32],
+    stale: I,
+) -> Result<usize, LweError> {
+    let layout = params.layout();
+    let rows = layout.rows() as usize;
+    if sa.len() != rows {
+        return Err(LweError::VectorLengthMismatch {
+            what: "query secret sA",
+            expected: rows,
+            got: sa.len(),
+        });
+    }
+    let mut multiply_adds = 0usize;
+    for d in stale {
+        if d.record >= layout.num_records() {
+            return Err(LweError::IndexOutOfRange {
+                what: "record",
+                index: d.record,
+                bound: layout.num_records(),
+            });
+        }
+        if d.cell >= layout.record_cells() {
+            return Err(LweError::IndexOutOfRange {
+                what: "cell",
+                index: d.cell,
+                bound: layout.record_cells(),
+            });
+        }
+        let col = layout.col(d.record, d.cell) as usize;
+        if !window.contains(&col) {
+            continue;
+        }
+        let weight = sa[layout.row(d.record) as usize];
+        let slot = &mut y[col - window.start];
+        *slot = slot.wrapping_sub(weight.wrapping_mul(d.delta as u32));
+        multiply_adds += 1;
+    }
+    Ok(multiply_adds)
 }
 
 #[cfg(test)]

@@ -177,7 +177,7 @@ fn theorem_6_1_as_of_correct_across_a_moved_pin() {
         } else {
             tt.move_pin_by_patch().unwrap();
         }
-        let pin_after_move = tt.inner().pin();
+        let pin_after_move = tt.inner().pin().expect("a whole-state move leaves a pin");
 
         // Second half, after the move.
         for round in (ROUNDS / 2)..ROUNDS {

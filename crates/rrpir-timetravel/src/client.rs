@@ -74,7 +74,7 @@ use crate::index::ArchiveIndex;
 use rand::CryptoRng;
 use rrpir_lwe::Hint;
 use rrpir_uipir::{
-    IndexClient, IndexReader, ServerAnswer, Transcript, TranscriptBounds, UipirError,
+    CellId, IndexClient, IndexReader, ServerAnswer, Transcript, TranscriptBounds, UipirError,
 };
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -505,6 +505,23 @@ impl<C: IndexClient> TimeTravelClient<C> {
         Ok(spent)
     }
 
+    /// Settle the named stale cells of the wrapped client into its hint
+    /// ([`IndexClient::settle_cells`]); returns the multiply-adds spent.
+    /// Safe at any time, with or without a pin in the window: an as-of read
+    /// is `D_t[i] = D̄[i] + F[i] − F_{t→k}[i]`, where `D̄` is whatever the
+    /// hint describes, `F` is the client's live staleness (which a settle
+    /// shrinks in step with `D̄`) and `F_{t→k}` comes from the archive, which
+    /// no settle touches (module docs; tests `partial_settle.rs`).
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexClient::settle_cells`], wrapped in [`TtError::Uipir`].
+    pub fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, TtError> {
+        let spent = self.inner.settle_cells(cells)?;
+        self.check_in_step()?;
+        Ok(spent)
+    }
+
     /// Move the wrapped client's pin to `version` by adopting a downloaded
     /// hint. Same safety as [`TimeTravelClient::move_pin_by_patch`].
     ///
@@ -619,7 +636,7 @@ mod tests {
         fn version(&self) -> u32 {
             self.client.version()
         }
-        fn pin(&self) -> u32 {
+        fn pin(&self) -> Option<u32> {
             self.client.pin()
         }
         fn staleness(&self) -> &rrpir_uipir::Staleness {
@@ -672,6 +689,9 @@ mod tests {
             // The contract violation: advance the version as a side effect.
             self.client.apply_transcript(&self.smuggled)?;
             self.client.move_pin_by_patch()
+        }
+        fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, UipirError> {
+            self.client.settle_cells(cells)
         }
         fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
             self.client.move_pin_by_download(hint, version)

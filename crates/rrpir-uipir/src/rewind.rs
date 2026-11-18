@@ -37,17 +37,17 @@
 //! # Complexity
 //!
 //! [`rewind`]: `Θ(|supp F|)` multiply-adds in `Z_q`, plus `O(|supp F|)` to
-//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)` multiply-adds,
-//! plus one pass over *every* record of `F` to find them — the loop below
-//! skips a non-matching residue with an `O(1)` check rather than an
-//! `O(1)`-to-*reach* one, so its total cost is `O(|supp F ∩ cols(i)|) +
-//! O(records(F))`, not `Θ(|supp F ∩ cols(i)|)` alone (S8 finding F-A3: a
-//! bench that priced this column as "per changed cell" using the op count
-//! this function returns, rather than the total staleness `c`, silently
-//! mixed in that scan cost). Indexing `F` by residue class, so the scan
-//! itself could skip non-matching records instead of visiting and
-//! rejecting them, is a possible future optimization — not implemented
-//! here.
+//! validate. [`rewind_restricted`]: `Θ(|supp F ∩ cols(i)|)` multiply-adds
+//! plus, when `f` is indexed by the layout's `ℓ`
+//! ([`Staleness::with_residue_classes`], which every [`crate::Client`]
+//! does), a walk over only the records of residue `i mod ℓ`: `O(|supp F ∩
+//! cols(i)|)` in total. (An `F` built with [`Staleness::new`] has one
+//! class, so there it is `O(|supp F ∩ cols(i)|) + O(records(F))`, the cost
+//! earlier versions of this module documented — S8 finding F-A3: a bench
+//! that priced the column as "per changed cell" from the op count, rather
+//! than from the total staleness `c`, silently mixed that scan in.) Both
+//! variants return the same multiply-add count and write the same cells as
+//! before; only the walk is shorter.
 //!
 //! # Related files
 //!
@@ -184,10 +184,7 @@ pub fn rewind_restricted(
     let ell = layout.records_per_row();
     let residue = index % ell;
     let mut multiply_adds = 0usize;
-    for (record, cells) in f.records() {
-        if record % ell != residue {
-            continue;
-        }
+    for (record, cells) in f.records_with_residue(ell, residue) {
         if record >= layout.num_records() {
             return Err(UipirError::RecordIndexOutOfRange {
                 index: record,
@@ -315,6 +312,45 @@ mod tests {
         assert_eq!(restricted[3], 4000, "col 3 is outside cols(0): untouched");
         assert_ne!(restricted[2], full[2], "full rewind does touch col 2");
         assert_ne!(restricted[3], full[3], "full rewind does touch col 3");
+    }
+
+    /// Indexing `F` by residue class changes only how fast the restricted
+    /// Rewind finds its entries: answers and counts are identical to a
+    /// single-class `F` (which scans and filters), for every index.
+    #[test]
+    fn restricted_is_bit_identical_with_and_without_residue_classes() {
+        let layout = Layout::new(12, 3, 3).unwrap(); // ell=3, w=3, rows=4, cols=9
+        let b = TranscriptBounds {
+            num_records: 12,
+            record_cells: 3,
+            plaintext_bits: 8,
+        };
+        let entries: Vec<CellDelta> = (0..12u32)
+            .flat_map(|r| {
+                (0..3u32)
+                    .filter(move |c| (r + c) % 2 == 0)
+                    .map(move |c| CellDelta {
+                        record: r,
+                        cell: c,
+                        delta: (r * 5 + c) as i32 - 20,
+                    })
+            })
+            .filter(|d| d.delta != 0)
+            .collect();
+        let t = Transcript::from_parts(1, entries);
+        let mut flat = Staleness::new();
+        let mut classed = Staleness::with_residue_classes(3);
+        flat.apply(&t, &b).unwrap();
+        classed.apply(&t, &b).unwrap();
+        let qu = [3u32, 1_000_003, 77, 9_999];
+        for index in 0..12 {
+            let mut a = [11u32, 22, 33, 44, 55, 66, 77, 88, 99];
+            let mut c = a;
+            let ops_flat = rewind_restricted(&layout, &qu, &flat, &mut a, index).unwrap();
+            let ops_classed = rewind_restricted(&layout, &qu, &classed, &mut c, index).unwrap();
+            assert_eq!((ops_flat, a), (ops_classed, c), "index {index}");
+            assert!(ops_flat > 0);
+        }
     }
 
     #[test]

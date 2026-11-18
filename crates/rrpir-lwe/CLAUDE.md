@@ -25,9 +25,11 @@ src/
   pir.rs        LweConfig, Seed, PublicParams<S>, PublicMatrix, Database,
                 Hint, Query, QueryState, Answer, Setup<S>; setup(_parallel),
                 compute_hint(_parallel), expand_public_matrix(_parallel),
-                query, answer, recover
-  prepared.rs   PreparedQuery/PreparedState; prepare, query_prepared,
-                recover_prepared, repair_prepared (FrodoPIR Fig. 1)
+                query, answer, recover, recover_lazy (secret-side correction;
+                QueryState keeps sA)
+  prepared.rs   PreparedQuery/PreparedState (both keep sA); prepare,
+                query_prepared, recover_prepared, recover_prepared_lazy,
+                repair_prepared, repair_prepared_state (FrodoPIR Fig. 1)
   patch.rs      CellDelta; patch_hint (entry-level hint patch, Eq. (2))
   size.rs       byte sizes of hint/query/answer/public-params
 ```

@@ -73,6 +73,10 @@ src/
   resize/growth**, always against the *same* `plaintext_bits` (fixed at
   `setup`, never renegotiated) and the *new* geometry
   (`rrpir_lwe::meets_budget`). `None` exists only for toy-dimension tests.
+- **Settles are in slot coordinates.** `IncClient::settle_cells`/
+  `finish_lazy` forward to the inner UIPIR client, whose records are slots;
+  a partially settled client has no single-version pin (`pin()` is `None`),
+  and a resize (below) replaces it outright.
 - **A resize is a scheduled pin move (paper §6.3), not a patch.**
   `IncClient::apply` on `StreamItem::Resize` calls `Client::replace` (the
   state `Client::new` builds, but the inner client's `HintEpoch` keeps

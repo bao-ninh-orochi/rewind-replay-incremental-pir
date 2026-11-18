@@ -24,9 +24,11 @@ pub use patch::{CellDelta, patch_hint};
 pub use pir::{
     Answer, Database, Hint, LweConfig, PublicMatrix, PublicParams, Query, QueryState, Seed, Setup,
     answer, compute_hint, compute_hint_parallel, expand_public_matrix,
-    expand_public_matrix_parallel, query, random_seed, recover, setup, setup_parallel,
+    expand_public_matrix_parallel, query, random_seed, recover, recover_lazy, setup,
+    setup_parallel,
 };
 pub use prepared::{
-    PreparedQuery, PreparedState, prepare, query_prepared, recover_prepared, repair_prepared,
+    PreparedQuery, PreparedState, prepare, query_prepared, recover_prepared, recover_prepared_lazy,
+    repair_prepared, repair_prepared_state,
 };
 pub use scheme::{Frodo, LweScheme, Simple};

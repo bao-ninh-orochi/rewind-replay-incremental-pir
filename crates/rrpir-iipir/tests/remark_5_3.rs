@@ -58,7 +58,11 @@ fn remark_5_3_append_rows_keeps_hint_and_pin() {
         hint_before.as_slice(),
         "growth must not change the hint: A*D only gained rows of zeros"
     );
-    assert_eq!(client.inner().pin(), 0, "growth must not move the pin");
+    assert_eq!(
+        client.inner().pin(),
+        Some(0),
+        "growth must not move the pin"
+    );
 
     // The 5 inserted records and the 3 still-empty newly available ones
     // both decode correctly.
