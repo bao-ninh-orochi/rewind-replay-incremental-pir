@@ -23,6 +23,8 @@ src/
                 apply/apply_observed(&Transcript, &bounds) (atomic), record(i),
                 records(), records_with_residue(l, r), settle(&[CellId]) ->
                 Vec<CellDelta>, to_cell_deltas(), clear(); CellId, Transition
+  guard.rs      StorageGuard (cap on |supp F|, low-water mark), GuardCounts;
+                enforced at the end of Client::apply_transcript (opt-in)
   settle.rs     SettleRule { theta, touch: TouchModel::{Full, Restricted} },
                 FinishCounts, Finished, SettleTracker (pub(crate)): BE(theta)
                 with an arrival-ordered queue + touch counter per group
@@ -47,7 +49,9 @@ src/
 - **The hint changes only through a settle or a pin move.** No method other
   than `Client::settle_cells` (also reached from `finish_counted`),
   `move_pin_by_patch` (= settle everything) and `move_pin_by_download`
-  writes `Client`'s `hint` field; `apply_transcript` only touches
+  writes `Client`'s `hint` field (`enforce_storage_guard`, which
+  `apply_transcript` calls only when an opt-in `StorageGuard` is set, goes
+  through `settle_cells`' code); `apply_transcript` otherwise only touches
   `staleness`, `version` and the rule's bookkeeping. The invariant is `hint
   = A·(D_now − F)`, tested bit-exactly after random interleavings of
   batches, queries, partial and whole settles. This is the property the

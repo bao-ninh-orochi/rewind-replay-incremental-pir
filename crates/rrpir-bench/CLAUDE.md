@@ -22,7 +22,9 @@ construction and incremental support growth — `Spread`, `k_cells_batch`,
 combinatorial pin-policy simulator and whole-state offline-optimum DP — `Trace`/`Ev`,
 the named trace generators, `Model` (`n`, `ℓ`, unit `weight`, touch model), `Price`,
 `simulate_policy`, `opt_dp`), `cell_sim` (the per-cell rule `BE(θ)`, the per-cell
-offline optimum, `Rule`/`simulate_rule`), `sim_rows` (the policy-table columns T5 and
+offline optimum, `Rule`/`simulate_rule`, the storage `Guard` and its two refills; the guard is outside the
+competitive model, so the optima stay unguarded, and `simulator_agrees_with_the_real_client_under_the_guard`
+checks it against `rrpir_uipir::StorageGuard`), `sim_rows` (the policy-table columns T5 and
 T7's ops mode share; `PriceArgs`); used by `t5_pin_policy`/`t7_trace`), `workload` (seeded records/change sets), `constants`
 (`N0`). One binary group per paper-number ID (`docs/paper-numbers.md`).
 

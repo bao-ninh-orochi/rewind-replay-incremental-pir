@@ -81,7 +81,55 @@ maintenance is excluded (common to every schedule that keeps `F`).
 `O(T^2)` DP (`t5_sim::opt_dp`), run only if `candidate boundaries x writes <=
 --opt-dp-limit` (default 6e10, about 110 s per price triple), else `-`. It runs on the day
 trace and is skipped on the week unless the limit is raised (about 26 minutes per price
-triple). Semantics: whole-state rows net, per-cell rows cancel-free (identical here).
+triple). Semantics: whole-state rows net, per-cell rows cancel-free; the two semantics
+coincide on this trace (no change returns a cell to a value it had at its pin), which is a
+statement about the *models*, not about the optima.
+
+**The per-cell and the whole-state optimum differ.** The per-cell optimum may settle any
+cells at any time; the whole-state optimum is restricted to whole-state settles (it moves the
+pin, settling all of `F` at once), so it can never be below the per-cell one and on the real
+trace it is well above it. Day trace, FrodoPIR shape, `Q = 10000`/day (multiply-adds):
+per-cell optimum 20,888,481,824, whole-state optimum 26,826,237,648. A whole-state
+move pays `n` for every cell in `F`, including cells a per-cell schedule would rather rent
+until their next change. Every whole-state schedule is a per-cell schedule, so the per-cell
+optimum is a lower bound for every policy, while the whole-state optimum bounds only the
+whole-state ones; the two ratio columns (`ratio_cell_opt`, `ratio_whole_opt`) have different
+denominators accordingly.
+
+**Storage guard (`--guard-cells <u64|hint>`, `--guard-low-water <fraction>`).** The per-cell
+rule never settles on the SimplePIR shape on this trace, so `F` grows without bound. N1 R2's
+guard caps `|supp F|` and the ops mode prices it. With the flag four more policies run:
+`per-cell-be+guard-settle` (when `|supp F|` exceeds the cap after a batch, settle the oldest
+cells down to the low-water mark, `n` multiply-adds per cell), `per-cell-be+guard-hint`
+(take a fresh hint: `F` is emptied at zero multiply-adds and a hint is downloaded; counted in
+`fresh_hints`, with `fresh_hint_bytes = fresh_hints x hint_bytes`), and the same two with
+`theta = inf` (`per-cell-never+...`; on SimplePIR `BE(n)` behaves like `never`, so these show
+the guard alone). `--guard-cells hint` sets the cap to the number of cells at which `F`
+reaches the size of the hint,
+
+    c_x = ceil((n * omega * log2 q + lambda) / L),   L = ceil(log2(N * w)) + ceil(log2(2p - 1)),
+
+with `omega` the layout's columns, `log2 q = 32`, `lambda = 128`, `w` the cells per record
+(`k` here) and `p = 2^plaintext_bits`; `L` is `rrpir_uipir::entry_bits` (Proposition 4.6) and
+the derived layout, `hint_bytes = 4 n omega`, `L` and `c_x` are printed at the start of the
+run and written as columns (`hint_bytes`, `entry_bits`, `guard_cells`, `guard_low_water`;
+`guard_low_water` is `0` for a hint refill). `--guard-low-water` is the fraction of the cap a
+settle run goes down to (default 0.5). Counts are in cells: the simulator settles whole
+accounts (the `k` cells of an account arrive together), so a run may end up to `k - 1` cells
+below the mark. `peak_support` is the support after the guard ran (a batch is applied before
+the guard, so one batch can transiently exceed the cap, as in the library). Plain per-cell
+columns and the optimum columns are unchanged. **The guard is outside the competitive model:**
+its forced settles and hint downloads are not rent decisions, the offline optima are those of
+the unguarded model, and the guarded rows' ratios to them (which can be below 1 for the hint
+refill, since a fresh hint costs no multiply-adds) say what the guard costs, not a bound. The
+real client's guard is `rrpir_uipir::StorageGuard`; the simulator is cross-checked against it
+(`cell_sim::simulator_agrees_with_the_real_client_under_the_guard`). The hint refill is priced
+only here (it is a server download, `Client::move_pin_by_download`).
+
+**Scale.** `--num-records N` overrides the id-space size for the layout (accounts keep their
+ids, so `N` must be at least the trace's id space; a smaller value is an error). The event
+stream is the same whatever `N` is; `N` changes only the layout (`ell`, `omega`, `k`, `hint_bytes`,
+`L`, `c_x`). `N = 205,000,000` works in ops mode (the derived layout is printed).
 
 ## Clock mode (`--mode clock`, CSV `results/t7_clock.csv`)
 

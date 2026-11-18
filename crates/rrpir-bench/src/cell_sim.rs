@@ -34,12 +34,23 @@
 //! the whole-state rows (`crate::t5_sim`) for net semantics; the CSV says so
 //! in its `semantics` column.
 //!
+//! **The storage guard is outside this model.** [`Guard`] caps `|supp F|` and
+//! forces settles (or a fresh hint) that are not paid for by rent, so a
+//! guarded run is *not* bounded by the offline optima, which stay those of
+//! the unguarded model (`opt_cell`, `crate::t5_sim::opt_dp`); the guarded
+//! rows' ratios to them measure what the guard costs. The real client's guard
+//! is `rrpir_uipir::StorageGuard`; [`simulate_cell_guarded`] restates it
+//! (settle refill) and the cross-check test below demands identical counts.
+//!
 //! # Design
 //!
 //! [`simulate_cell_be`] keeps, per touch group, a touch counter and an
 //! arrival-ordered FIFO of `(unit, snap)`; a unit's count is `touches −
 //! snap`, and arrival order is snap order, so the due cells are the front of
-//! the queue (the same structure as `rrpir_uipir`'s tracker). State is dense
+//! the queue (the same structure as `rrpir_uipir`'s tracker). With a guard
+//! there is one more global arrival queue; entries carry a per-unit stamp so
+//! a settled or re-entered unit leaves a tombstone in whichever queue it is
+//! not popped from. State is dense
 //! over the id space but only units that change are ever touched.
 //!
 //! [`opt_cell`] processes the stream once. Per unit it keeps two costs, `fresh`
@@ -62,8 +73,52 @@ use rrpir_uipir::{
 };
 use std::collections::VecDeque;
 
+/// How the storage guard empties `F` once it triggers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refill {
+    /// Settle the oldest stale cells down to the low-water mark: `n`
+    /// multiply-adds per cell (`rrpir_uipir::StorageGuard`).
+    Settle,
+    /// Take a fresh hint: `F` is emptied at zero multiply-adds and one
+    /// `fresh_hints` is counted (its bytes are the layout's hint size).
+    Hint,
+}
+
+/// The storage guard of N1 R2's remarks: when `|supp F|` exceeds `cap` cells
+/// after a batch, refill down to `low_water` cells (settle) or to zero (hint).
+/// Outside the competitive model: the offline optima of the unguarded model
+/// do not bound a guarded run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guard {
+    /// The cap on `|supp F|`, in cells.
+    pub cap: u64,
+    /// The support a settle run goes down to, in cells (`<= cap`; unused by
+    /// [`Refill::Hint`], which empties `F`).
+    pub low_water: u64,
+    /// How the guard refills.
+    pub refill: Refill,
+}
+
+impl Guard {
+    /// A guard with `low_water = floor(cap * fraction)` (`fraction` clamped
+    /// to `[0, 1]`).
+    pub fn new(cap: u64, low_water_fraction: f64, refill: Refill) -> Self {
+        let f = if low_water_fraction.is_finite() {
+            low_water_fraction.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        Self {
+            cap,
+            low_water: ((cap as f64 * f).floor() as u64).min(cap),
+            refill,
+        }
+    }
+}
+
 /// A policy the simulator can run: the four whole-state rules
-/// (`rrpir_uipir::policy`) and the per-cell `BE(θ)`.
+/// (`rrpir_uipir::policy`), the per-cell `BE(θ)` and the per-cell rule with a
+/// storage guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     /// Prior work: settle every cell as its batch arrives, keep no `F`.
@@ -76,6 +131,14 @@ pub enum Rule {
     WholeBreakEven,
     /// The per-cell rule `BE(θ)`.
     CellBreakEven(u64),
+    /// The per-cell rule `BE(θ)` (`θ = ` [`THETA_NEVER`] is "never settle on
+    /// rent") with a storage guard.
+    Guarded {
+        /// The threshold of the per-cell rule under the guard.
+        theta: u64,
+        /// The guard.
+        guard: Guard,
+    },
 }
 
 impl Rule {
@@ -87,13 +150,27 @@ impl Rule {
             Rule::Never => "never",
             Rule::WholeBreakEven => "whole-be",
             Rule::CellBreakEven(_) => "per-cell-be",
+            Rule::Guarded { theta, guard } => match (*theta == THETA_NEVER, guard.refill) {
+                (false, Refill::Settle) => "per-cell-be+guard-settle",
+                (false, Refill::Hint) => "per-cell-be+guard-hint",
+                (true, Refill::Settle) => "per-cell-never+guard-settle",
+                (true, Refill::Hint) => "per-cell-never+guard-hint",
+            },
         }
     }
 
     /// The threshold, or `None` for a whole-state rule.
     pub fn theta(&self) -> Option<u64> {
         match self {
-            Rule::CellBreakEven(t) => Some(*t),
+            Rule::CellBreakEven(t) | Rule::Guarded { theta: t, .. } => Some(*t),
+            _ => None,
+        }
+    }
+
+    /// The storage guard, if the rule has one.
+    pub fn guard(&self) -> Option<Guard> {
+        match self {
+            Rule::Guarded { guard, .. } => Some(*guard),
             _ => None,
         }
     }
@@ -101,7 +178,7 @@ impl Rule {
     /// Does this rule use the net-change semantics of the whole-state engine
     /// (`true`) or the cancel-free per-cell model (`false`)?
     pub fn net_semantics(&self) -> bool {
-        !matches!(self, Rule::CellBreakEven(_))
+        !matches!(self, Rule::CellBreakEven(_) | Rule::Guarded { .. })
     }
 }
 
@@ -119,6 +196,7 @@ pub fn simulate_rule(events: &[Ev<'_>], model: &Model, rule: Rule) -> SimResult 
         Rule::Never => simulate_policy(events, model, &mut Never),
         Rule::WholeBreakEven => simulate_policy(events, model, &mut BreakEven::new()),
         Rule::CellBreakEven(theta) => simulate_cell_be(events, model, theta),
+        Rule::Guarded { theta, guard } => simulate_cell_guarded(events, model, theta, Some(guard)),
     }
 }
 
@@ -126,6 +204,28 @@ pub fn simulate_rule(events: &[Ev<'_>], model: &Model, rule: Rule) -> SimResult 
 /// module docs. `θ = ` [`THETA_NEVER`] never settles, `θ ≤ 1` settles a cell
 /// at its first touch. Counts are in cells (`× weight`); `pin_moves` is `0`.
 pub fn simulate_cell_be(events: &[Ev<'_>], model: &Model, theta: u64) -> SimResult {
+    simulate_cell_guarded(events, model, theta, None)
+}
+
+/// [`simulate_cell_be`] with an optional storage guard ([`Guard`]).
+///
+/// The guard runs after every batch (as `Client::apply_transcript` does):
+/// if `live × weight > cap` it settles the oldest stale *units* (a unit's
+/// `weight` cells arrive together, so they are settled together) until
+/// `live × weight ≤ low_water` ([`Refill::Settle`], `n` per cell), or empties
+/// `F` ([`Refill::Hint`], one fresh hint, no multiply-adds). With
+/// `weight = 1` this is cell-exact and equals the real client
+/// (`simulator_agrees_with_the_real_client`); with `weight = k` the settle
+/// stops at a unit boundary, so it may end below the low-water mark by up to
+/// `k − 1` cells. `peak_support` is the largest support *after* the guard
+/// ran (what is stored between operations; a batch is applied before the
+/// guard, so a single batch can transiently exceed the cap).
+pub fn simulate_cell_guarded(
+    events: &[Ev<'_>],
+    model: &Model,
+    theta: u64,
+    guard: Option<Guard>,
+) -> SimResult {
     let universe = universe(events);
     let groups = model.groups();
     let w = u64::from(model.weight);
@@ -133,14 +233,21 @@ pub fn simulate_cell_be(events: &[Ev<'_>], model: &Model, theta: u64) -> SimResu
 
     let mut stale = vec![false; universe];
     let mut snap = vec![0u64; universe];
+    // Entry stamps: a queue entry `(cell, stamp)` is live iff the cell is
+    // stale and its current stamp is `stamp` (a settled or re-entered cell
+    // leaves a tombstone behind).
+    let mut stamp = vec![0u32; universe];
     let mut touches = vec![0u64; groups];
-    let mut queues: Vec<VecDeque<u32>> = vec![VecDeque::new(); groups];
+    let mut queues: Vec<VecDeque<(u32, u32)>> = vec![VecDeque::new(); groups];
+    let mut order: VecDeque<(u32, u32)> = VecDeque::new(); // guard only
     let mut live = vec![0u64; groups];
     let mut live_total = 0u64;
     let mut peak = 0u64;
 
     let mut counts = OpCounts::default();
     let mut settled = 0u64;
+    let mut guard_settled = 0u64;
+    let mut fresh_hints = 0u64;
     let mut queries = 0u32;
 
     for event in events {
@@ -153,9 +260,49 @@ pub fn simulate_cell_be(events: &[Ev<'_>], model: &Model, theta: u64) -> SimResu
                         let g = model.group_of_cell(cell);
                         stale[i] = true;
                         snap[i] = touches[g];
-                        queues[g].push_back(cell);
+                        stamp[i] = stamp[i].wrapping_add(1);
+                        queues[g].push_back((cell, stamp[i]));
+                        if guard.is_some() {
+                            order.push_back((cell, stamp[i]));
+                        }
                         live[g] += 1;
                         live_total += 1;
+                    }
+                }
+                if let Some(gd) = guard
+                    && live_total * w > gd.cap
+                {
+                    match gd.refill {
+                        Refill::Settle => {
+                            while live_total * w > gd.low_water {
+                                let Some((cell, st)) = order.pop_front() else {
+                                    break;
+                                };
+                                let i = cell as usize;
+                                if !(stale[i] && stamp[i] == st) {
+                                    continue; // tombstone
+                                }
+                                stale[i] = false;
+                                live[model.group_of_cell(cell)] -= 1;
+                                live_total -= 1;
+                                settled += w;
+                                guard_settled += w;
+                            }
+                        }
+                        Refill::Hint => {
+                            for (cell, st) in order.drain(..) {
+                                let i = cell as usize;
+                                if stale[i] && stamp[i] == st {
+                                    stale[i] = false;
+                                }
+                            }
+                            for q in &mut queues {
+                                q.clear();
+                            }
+                            live.fill(0);
+                            live_total = 0;
+                            fresh_hints += 1;
+                        }
                     }
                 }
                 peak = peak.max(live_total);
@@ -164,8 +311,12 @@ pub fn simulate_cell_be(events: &[Ev<'_>], model: &Model, theta: u64) -> SimResu
                 queries += 1;
                 let g = model.group_of_query(*class);
                 // Settle every cell this query would touch for the θ-th time.
-                while let Some(&cell) = queues[g].front() {
+                while let Some(&(cell, st)) = queues[g].front() {
                     let i = cell as usize;
+                    if !(stale[i] && stamp[i] == st) {
+                        queues[g].pop_front(); // tombstone
+                        continue;
+                    }
                     if touches[g].wrapping_sub(snap[i]) < due_after {
                         break; // younger entries have larger snaps
                     }
@@ -191,6 +342,8 @@ pub fn simulate_cell_be(events: &[Ev<'_>], model: &Model, theta: u64) -> SimResu
         first_move_at: None,
         first_move_query: None,
         queries,
+        guard_settled_cells: guard_settled,
+        fresh_hints,
     }
 }
 
@@ -429,7 +582,12 @@ mod tests {
     /// cells, for both backends (`ℓ = 1` and `ℓ = 3`), both touch models and
     /// several thresholds. Changes bump a cell by one, so no change cancels
     /// (the cancel-free model of the module docs applies).
-    fn cross_check<S: rrpir_lwe::LweScheme>(seed: u64, theta: u64, touch: TouchModel) {
+    fn cross_check<S: rrpir_lwe::LweScheme>(
+        seed: u64,
+        theta: u64,
+        touch: TouchModel,
+        guard: Option<Guard>,
+    ) {
         use rand::SeedableRng;
         use rrpir_lwe::{Database, Layout, LweConfig, setup};
         use rrpir_uipir::{Client, Server, SettleRule, Update};
@@ -448,6 +606,13 @@ mod tests {
         let (mut server, public) = Server::new(built, 0);
         let mut client = Client::<S>::new(&public, 0);
         client.set_settle_rule(Some(SettleRule::new(theta, touch)));
+        if let Some(g) = guard
+            && g.refill == Refill::Settle
+        {
+            client.set_storage_guard(Some(
+                rrpir_uipir::StorageGuard::new(g.cap as usize).with_low_water(g.low_water as usize),
+            ));
+        }
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
 
         let mut dice = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -460,6 +625,7 @@ mod tests {
 
         let mut events: Vec<TraceEvent> = Vec::new();
         let (mut rewind, mut settled) = (0u64, 0u64);
+        let (mut guard_settled, mut fresh, mut peak) = (0u64, 0u64, 0u64);
         for _ in 0..60 {
             if roll(3) != 0 {
                 // A batch of 1-3 distinct records, every cell bumped by one.
@@ -486,9 +652,21 @@ mod tests {
                         value: cells,
                     });
                 }
-                writes.sort_unstable();
+                // Arrival order inside a batch is the transcript's: (record, cell).
+                writes.sort_unstable_by_key(|&(u, _)| (u % N_REC, u / N_REC));
                 let t = server.apply_batch(&batch).unwrap();
-                client.apply_transcript(&t).unwrap();
+                let counts = client.apply_transcript_counted(&t).unwrap();
+                guard_settled += counts.settled_cells as u64;
+                if let Some(g) = guard
+                    && g.refill == Refill::Hint
+                    && client.staleness().support() as u64 > g.cap
+                {
+                    // A fresh hint empties F; the equivalent local state is a
+                    // whole-state patch (its multiply-adds are not compared).
+                    client.move_pin_by_patch().unwrap();
+                    fresh += 1;
+                }
+                peak = peak.max(client.staleness().support() as u64);
                 events.push(TraceEvent::Batch(writes));
             } else {
                 let index = roll(u64::from(N_REC)) as u32;
@@ -515,7 +693,19 @@ mod tests {
             weight: 1,
             touch,
         };
-        let sim = simulate_cell_be(&trace.view(), &m, theta);
+        let sim = simulate_cell_guarded(&trace.view(), &m, theta, guard);
+        // The settles of the rule (in `finish_counted`) and of the guard
+        // (in `apply_transcript`) both count as settled cells.
+        settled += guard_settled;
+        assert_eq!(
+            sim.guard_settled_cells, guard_settled,
+            "guard settled, seed {seed} theta {theta} {touch:?} {guard:?}"
+        );
+        assert_eq!(sim.fresh_hints, fresh, "fresh hints");
+        assert_eq!(sim.peak_support, peak, "peak, seed {seed} {guard:?}");
+        if let Some(g) = guard {
+            assert!(peak <= g.cap);
+        }
         assert_eq!(
             sim.counts.rewind, rewind,
             "rent, seed {seed} theta {theta} {touch:?}"
@@ -525,11 +715,25 @@ mod tests {
             "settled, seed {seed} theta {theta} {touch:?}"
         );
         // The comparison is not vacuous.
-        if theta == 1 {
-            assert!(settled > 0, "theta 1 must settle something");
-        }
-        if theta == THETA_NEVER {
-            assert!(settled == 0 && rewind > 0);
+        match guard {
+            None => {
+                if theta == 1 {
+                    assert!(settled > 0, "theta 1 must settle something");
+                }
+                if theta == THETA_NEVER {
+                    assert!(settled == 0 && rewind > 0);
+                }
+            }
+            Some(g) => {
+                // A small cap is hit in 60 steps; a settle refill settles
+                // cells, a hint refill takes hints.
+                if g.cap <= 4 {
+                    assert!(guard_settled + fresh > 0, "the guard never ran");
+                }
+                if theta == THETA_NEVER && g.refill == Refill::Settle {
+                    assert_eq!(settled, guard_settled, "only the guard settles");
+                }
+            }
         }
     }
 
@@ -538,11 +742,56 @@ mod tests {
         for seed in [1u64, 2, 3] {
             for theta in [1u64, 2, 4, 9, THETA_NEVER] {
                 for touch in [TouchModel::Full, TouchModel::Restricted] {
-                    cross_check::<rrpir_lwe::Frodo>(seed, theta, touch);
-                    cross_check::<rrpir_lwe::Simple>(seed, theta, touch);
+                    cross_check::<rrpir_lwe::Frodo>(seed, theta, touch, None);
+                    cross_check::<rrpir_lwe::Simple>(seed, theta, touch, None);
                 }
             }
         }
+    }
+
+    /// The same cross-check with the storage guard, both refills, for the
+    /// rule `BE(θ)` and for `θ = ∞` (nothing but the guard settles).
+    #[test]
+    fn simulator_agrees_with_the_real_client_under_the_guard() {
+        for seed in [1u64, 2, 3] {
+            for theta in [1u64, 4, THETA_NEVER] {
+                for touch in [TouchModel::Full, TouchModel::Restricted] {
+                    for refill in [Refill::Settle, Refill::Hint] {
+                        for (cap, low) in [(4u64, 2u64), (9, 3), (0, 0)] {
+                            let g = Guard {
+                                cap,
+                                low_water: low,
+                                refill,
+                            };
+                            cross_check::<rrpir_lwe::Frodo>(seed, theta, touch, Some(g));
+                            cross_check::<rrpir_lwe::Simple>(seed, theta, touch, Some(g));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A guard whose cap is never reached changes nothing; a guard-hint
+    /// run costs no multiply-adds for the refill and counts hints; a
+    /// guard-settle run pays `n` per cell and stops at the low-water mark.
+    #[test]
+    fn guard_basics() {
+        let t = one_new_cell_per_query(20);
+        let m = model(4, 1, TouchModel::Full);
+        let plain = simulate_cell_be(&t.view(), &m, THETA_NEVER);
+        let loose = Guard::new(1000, 0.5, Refill::Settle);
+        let same = simulate_cell_guarded(&t.view(), &m, THETA_NEVER, Some(loose));
+        assert_eq!(same, plain);
+
+        // One new cell per query, never settling on rent: F grows by one.
+        let settle = Guard::new(6, 0.5, Refill::Settle); // 7 > 6 -> down to 3
+        let r = simulate_cell_guarded(&t.view(), &m, THETA_NEVER, Some(settle));
+        assert!(r.peak_support <= 6);
+        assert_eq!(r.settled_cells, r.guard_settled_cells);
+        assert_eq!(r.counts.patch, 4 * r.settled_cells);
+        assert_eq!(r.fresh_hints, 0);
+        assert_eq!(r.settled_cells, 16, "7 -> 3, four times in 20 arrivals");
     }
 
     /// θ = ∞ never settles; θ = 1 settles on the first touch.

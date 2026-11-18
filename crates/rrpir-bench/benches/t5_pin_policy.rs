@@ -257,6 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &result,
                 time_price.as_ref(),
                 &optima,
+                None,
             ));
             assert_eq!(row.len(), hdr.len());
             sink.row(&row)?;

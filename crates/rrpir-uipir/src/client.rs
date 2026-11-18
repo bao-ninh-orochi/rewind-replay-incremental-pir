@@ -8,7 +8,10 @@
 //! *settle* ([`Client::settle_cells`] folds chosen cells of `F` into it;
 //! [`Client::move_pin_by_patch`] settles all of them) or a pin move by
 //! download ([`Client::move_pin_by_download`]); no query, transcript or
-//! read touches it.
+//! read touches it, except that an *opt-in* storage guard
+//! ([`Client::set_storage_guard`], [`crate::guard`]) settles the oldest
+//! stale cells at the end of [`Client::apply_transcript`] when `|supp F|`
+//! exceeds its cap.
 //! [`Client::query`] draws a query (fresh or from a precomputed queue);
 //! [`Client::finish`] runs `Rewind` (restricted to `cols(index)`) then
 //! `Recover` then `Replay` — the online phase's client half of Fig. 3 —
@@ -18,7 +21,8 @@
 //!
 //! - **The hint is sacred.** No method except the settle and pin-move
 //!   methods writes `self.hint`; [`Client::apply_transcript`] only ever
-//!   touches `self.staleness` and `self.version`. This is the one property
+//!   touches `self.staleness` and `self.version` (and, with a storage guard
+//!   set, runs the same settle code when the cap is exceeded). This is the one property
 //!   the whole construction exists to provide (§4: "none of them touches
 //!   the hint"). Every hint write also bumps the [`HintEpoch`].
 //! - **The pin is `Option`.** While only whole-state moves have happened the
@@ -73,12 +77,13 @@
 //!   when to call a pin-move method.
 
 use crate::error::UipirError;
+use crate::guard::{GuardCounts, StorageGuard};
 use crate::policy::PublicStaleness;
 use crate::replay::replay;
 use crate::rewind::{rewind, rewind_restricted};
 use crate::server::{GrowthEvent, ServerAnswer, SetupPublic};
 use crate::settle::{FinishCounts, Finished, SettleRule, SettleTracker, TouchModel};
-use crate::staleness::{CellId, Staleness};
+use crate::staleness::{CellId, Staleness, Transition};
 use crate::transcript::{Transcript, bounds_of};
 use rand::CryptoRng;
 use rrpir_lwe::{
@@ -220,6 +225,38 @@ pub struct Client<S> {
     /// The per-cell settle rule's bookkeeping, if one is set. Client-local:
     /// in the restricted model it depends on queried indices.
     tracker: Option<SettleTracker>,
+    /// The optional storage guard ([`StorageGuard`]) and its arrival order.
+    guard: Option<GuardState>,
+}
+
+/// The storage guard's state: its parameters, a `θ = ∞` full-touch tracker
+/// used only as an arrival-ordered queue of the stale cells, and what it has
+/// cost so far.
+struct GuardState {
+    cfg: StorageGuard,
+    order: SettleTracker,
+    totals: GuardCounts,
+}
+
+impl GuardState {
+    fn new(cfg: StorageGuard, ell: u32, f: &Staleness) -> Self {
+        Self {
+            cfg,
+            order: SettleTracker::new(SettleRule::never(TouchModel::Full), ell, f),
+            totals: GuardCounts::default(),
+        }
+    }
+
+    /// Feed one `F` membership change. Every entry advances the tracker's
+    /// (otherwise unused) touch counter, so each entry has a distinct `snap`
+    /// and a cell that left `F` and re-entered is told apart from its old
+    /// queue entry, which becomes a tombstone: arrival order stays exact.
+    fn observe(&mut self, cell: CellId, change: Transition) {
+        self.order.observe(cell, change);
+        if change == Transition::Entered {
+            self.order.touch(0);
+        }
+    }
 }
 
 impl<S: LweScheme> Client<S> {
@@ -252,6 +289,7 @@ impl<S: LweScheme> Client<S> {
             prepared: VecDeque::new(),
             epoch: HintEpoch::new(public.params.seed()),
             tracker: None,
+            guard: None,
         }
     }
 
@@ -272,9 +310,11 @@ impl<S: LweScheme> Client<S> {
         };
         let matrix = expand_public_matrix::<S>(&public.params);
         let rule = self.settle_rule();
+        let guard = self.storage_guard();
         *self = Self::from_parts(public, matrix, pin);
         self.epoch = epoch;
         self.set_settle_rule(rule);
+        self.set_storage_guard(guard);
     }
 
     /// `StalenessUpdate(F, trans)` (paper §4): fold `t`'s entries into
@@ -287,7 +327,24 @@ impl<S: LweScheme> Client<S> {
     /// applied in order, one version at a time; otherwise any
     /// [`Staleness::apply`] error. On error, `F` and the version are
     /// left unchanged.
+    ///
+    /// With a storage guard set ([`Client::set_storage_guard`]) the guard
+    /// runs at the end of this call (see [`crate::guard`]); what it settled
+    /// is added to [`Client::guard_totals`], or returned by
+    /// [`Client::apply_transcript_counted`]. Without one nothing else happens.
     pub fn apply_transcript(&mut self, t: &Transcript) -> Result<(), UipirError> {
+        self.apply_transcript_counted(t).map(|_| ())
+    }
+
+    /// [`Client::apply_transcript`], returning what the storage guard did in
+    /// this call (all zero when no guard is set or it did not trigger).
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::apply_transcript`]. If the guard's settle failed
+    /// (unreachable: every entry in `F` was validated on arrival) the
+    /// transcript stays applied and `F` is unchanged by the failed settle.
+    pub fn apply_transcript_counted(&mut self, t: &Transcript) -> Result<GuardCounts, UipirError> {
         let expected = self.version + 1;
         if t.version() != expected {
             return Err(UipirError::VersionMismatch {
@@ -296,15 +353,74 @@ impl<S: LweScheme> Client<S> {
             });
         }
         let bounds = bounds_of(&self.params);
-        match self.tracker.as_mut() {
-            Some(tracker) => {
-                self.staleness
-                    .apply_observed(t, &bounds, |cell, change| tracker.observe(cell, change))?;
-            }
-            None => self.staleness.apply(t, &bounds)?,
+        let tracker = &mut self.tracker;
+        let guard = &mut self.guard;
+        if tracker.is_none() && guard.is_none() {
+            self.staleness.apply(t, &bounds)?;
+        } else {
+            self.staleness.apply_observed(t, &bounds, |cell, change| {
+                if let Some(tr) = tracker.as_mut() {
+                    tr.observe(cell, change);
+                }
+                if let Some(g) = guard.as_mut() {
+                    g.observe(cell, change);
+                }
+            })?;
         }
         self.version = t.version();
-        Ok(())
+        self.enforce_storage_guard()
+    }
+
+    /// Opt in to (or, with `None`, out of) the storage guard
+    /// ([`StorageGuard`], module [`crate::guard`]): a cap on `|supp F|`
+    /// enforced at the end of every [`Client::apply_transcript`]. Cells
+    /// already stale are ordered by `(record, cell)`. Setting a guard does
+    /// not itself settle anything; call [`Client::enforce_storage_guard`] to
+    /// enforce it now. The accumulated [`Client::guard_totals`] restart at
+    /// zero. Client-local; nothing is sent.
+    pub fn set_storage_guard(&mut self, guard: Option<StorageGuard>) {
+        let ell = self.params.layout().records_per_row();
+        self.guard = guard.map(|g| GuardState::new(g, ell, &self.staleness));
+    }
+
+    /// The storage guard in force, if any.
+    pub fn storage_guard(&self) -> Option<StorageGuard> {
+        self.guard.as_ref().map(|g| g.cfg)
+    }
+
+    /// Everything the storage guard has settled since it was set.
+    pub fn guard_totals(&self) -> GuardCounts {
+        self.guard.as_ref().map(|g| g.totals).unwrap_or_default()
+    }
+
+    /// Enforce the storage guard now: if `|supp F|` exceeds the cap, settle
+    /// the oldest stale cells down to the low-water mark
+    /// ([`Client::settle_cells`] semantics, including the epoch bump).
+    /// Returns what this call settled; all zero without a guard or below
+    /// the cap.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::settle_cells`].
+    pub fn enforce_storage_guard(&mut self) -> Result<GuardCounts, UipirError> {
+        let Some(g) = self.guard.as_mut() else {
+            return Ok(GuardCounts::default());
+        };
+        let excess = g.cfg.excess(self.staleness.support());
+        if excess == 0 {
+            return Ok(GuardCounts::default());
+        }
+        let cells = g.order.pop_oldest(excess);
+        let (settled_cells, settle_madds) = self.settle_impl(&cells, None)?;
+        let counts = GuardCounts {
+            runs: 1,
+            settled_cells,
+            settle_madds,
+        };
+        if let Some(g) = self.guard.as_mut() {
+            g.totals = g.totals.plus(counts);
+        }
+        Ok(counts)
     }
 
     /// `Query(i)` (paper Fig. 3): draw a query for record `index`, from
@@ -663,12 +779,16 @@ impl<S: LweScheme> Client<S> {
                 return Err(e);
             }
         };
-        if let Some(tracker) = self.tracker.as_mut() {
-            for d in &deltas {
-                tracker.left(CellId {
-                    record: d.record,
-                    cell: d.cell,
-                });
+        for d in &deltas {
+            let cell = CellId {
+                record: d.record,
+                cell: d.cell,
+            };
+            if let Some(tracker) = self.tracker.as_mut() {
+                tracker.left(cell);
+            }
+            if let Some(g) = self.guard.as_mut() {
+                g.order.left(cell);
             }
         }
         self.epoch = self.epoch.bumped();
@@ -689,10 +809,24 @@ impl<S: LweScheme> Client<S> {
         Ok((deltas.len(), spent))
     }
 
+    /// `F` was cleared by a whole-state move: forget every tracked cell.
+    fn clear_trackers(&mut self) {
+        if let Some(tracker) = self.tracker.as_mut() {
+            tracker.clear();
+        }
+        if let Some(g) = self.guard.as_mut() {
+            g.order.clear();
+        }
+    }
+
     /// Rebuild the rule's bookkeeping from `F` (counts restart at zero):
     /// only after a failed settle, which cannot happen for entries this
     /// client validated itself.
     fn resync_tracker(&mut self) {
+        let ell = self.params.layout().records_per_row();
+        if let Some(g) = self.guard.as_mut() {
+            g.order = SettleTracker::new(SettleRule::never(TouchModel::Full), ell, &self.staleness);
+        }
         if let Some(tracker) = &self.tracker {
             let rule = tracker.rule();
             self.tracker = Some(SettleTracker::new(
@@ -828,9 +962,7 @@ impl<S: LweScheme> Client<S> {
         let deltas = self.staleness.to_cell_deltas();
         let spent = self.fold_into_hint(&deltas)?;
         self.staleness.clear();
-        if let Some(tracker) = self.tracker.as_mut() {
-            tracker.clear();
-        }
+        self.clear_trackers();
         self.pin = Some(self.version);
         self.anchor = self.version;
         self.epoch = self.epoch.bumped();
@@ -857,9 +989,7 @@ impl<S: LweScheme> Client<S> {
                 got: version,
             });
         }
-        if let Some(tracker) = self.tracker.as_mut() {
-            tracker.clear();
-        }
+        self.clear_trackers();
         self.hint = hint;
         self.pin = Some(version);
         self.anchor = version;
