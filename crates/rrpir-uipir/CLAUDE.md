@@ -27,7 +27,10 @@ src/
                 enforced at the end of Client::apply_transcript (opt-in)
   settle.rs     SettleRule { theta, touch: TouchModel::{Full, Restricted} },
                 FinishCounts, Finished, SettleTracker (pub(crate)): BE(theta)
-                with an arrival-ordered queue + touch counter per group
+                in the stale-until-settled model: an arrival-ordered queue +
+                touch counter per group; a cell stays tracked through
+                cancellation of its F entry, a due cell is settled (F nonzero)
+                or retired for free (F zero)
   rewind.rs     rewind, rewind_restricted (both return the multiply-add count)
   replay.rs     replay
   server.rs     Server<S> (params, db, version, pins, optional hint service),
@@ -71,6 +74,18 @@ src/
 - **Rule state is client-local and never reaches a policy.** The per-cell
   rule's counters (`SettleTracker`) depend on queried indices in the
   restricted model; `public_staleness()` is unaffected by them.
+- **`BE(θ)` counts in the stale-until-settled model.** A cell's count starts
+  at its first change after its last settle or retirement and is *never*
+  reset by its `F` entry cancelling to zero or re-entering (restarting there
+  makes the cost unbounded against the offline optimum: test
+  `cancellation.rs`). Touches count whether or not the entry is zero; rent is
+  paid only for cells in `F`; a due cell is settled if nonzero, else
+  *retired* for free (`FinishCounts::retired_cells`, no hint write, no epoch
+  bump). `SettleTracker::observe(Left)` is therefore a no-op; only `forget`
+  (settle/retire/pin move) ends a count. Tracker memory is `O(cells changed
+  since their last settle/retirement)`, cancelled cells included. The storage
+  guard reuses the tracker (`θ = ∞`, same order) and retires the cancelled
+  cells it meets.
 - **`Staleness` is indexed by `record mod l`** (`with_residue_classes`,
   which every `Client` uses) so `rewind_restricted` costs `O(|F ∩ cols(i)|)`;
   a `Staleness::new()` (one class) behaves identically, only slower.

@@ -87,7 +87,9 @@ rrpir-uipir/src/
                 to_cell_deltas(), clear(); CellId, Transition
   guard.rs      StorageGuard (cap on |supp F|), GuardCounts (opt-in, applied
                 at the end of apply_transcript)
-  settle.rs     SettleRule/TouchModel (BE(theta), N1 R2), FinishCounts,
+  settle.rs     SettleRule/TouchModel (BE(theta) in the stale-until-settled
+                model, N1 R2: counts survive F-entry cancellation, a due
+                cancelled cell is retired for free), FinishCounts,
                 Finished, SettleTracker (pub(crate))
   rewind.rs     rewind, rewind_restricted (both return the multiply-add count)
   replay.rs     replay
