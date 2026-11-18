@@ -40,7 +40,7 @@
 //! [`crate::codec::decode`] or was handed in directly).
 //! [`Staleness::apply_observed`] does the same and reports which cells
 //! entered or left the support, which is what the per-cell settle rule's
-//! bookkeeping (the `settle` module) is driven by.
+//! bookkeeping ([`crate::settle`]) is driven by.
 //!
 //! [`Staleness::settle`] removes a set of cells and returns their deltas:
 //! the caller adds them into its hint (`H[:,x] += γ·A[:,r]`) and `F` then
@@ -66,7 +66,7 @@
 //! - [`crate::rewind::rewind`], [`crate::replay::replay`] — the two readers of `F`.
 //! - [`crate::client`] — owns the client's live `Staleness`; shrinks it by
 //!   settling cells and resets it on a whole-state move.
-//! - `crate::settle` — the per-cell break-even rule, driven by the
+//! - [`crate::settle`] — the per-cell break-even rule, driven by the
 //!   transitions [`Staleness::apply_observed`] reports.
 
 use crate::error::UipirError;

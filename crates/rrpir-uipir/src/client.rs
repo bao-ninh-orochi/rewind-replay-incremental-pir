@@ -75,8 +75,9 @@
 use crate::error::UipirError;
 use crate::policy::PublicStaleness;
 use crate::replay::replay;
-use crate::rewind::rewind_restricted;
+use crate::rewind::{rewind, rewind_restricted};
 use crate::server::{GrowthEvent, ServerAnswer, SetupPublic};
+use crate::settle::{FinishCounts, Finished, SettleRule, SettleTracker, TouchModel};
 use crate::staleness::{CellId, Staleness};
 use crate::transcript::{Transcript, bounds_of};
 use rand::CryptoRng;
@@ -84,7 +85,7 @@ use rrpir_lwe::{
     Answer, CellDelta, Hint, LweScheme, PreparedQuery, PreparedState, PublicMatrix, PublicParams,
     Query, QueryState, Seed, expand_public_matrix, expand_public_matrix_parallel, patch_hint,
     prepare as lwe_prepare, query as lwe_query, query_prepared, recover, recover_lazy,
-    recover_prepared, recover_prepared_lazy, repair_prepared,
+    recover_prepared, recover_prepared_lazy, repair_prepared, repair_prepared_state,
 };
 use std::collections::VecDeque;
 
@@ -216,6 +217,9 @@ pub struct Client<S> {
     staleness: Staleness,
     prepared: VecDeque<PreparedQuery>,
     epoch: HintEpoch,
+    /// The per-cell settle rule's bookkeeping, if one is set. Client-local:
+    /// in the restricted model it depends on queried indices.
+    tracker: Option<SettleTracker>,
 }
 
 impl<S: LweScheme> Client<S> {
@@ -247,6 +251,7 @@ impl<S: LweScheme> Client<S> {
             staleness: Staleness::with_residue_classes(public.params.layout().records_per_row()),
             prepared: VecDeque::new(),
             epoch: HintEpoch::new(public.params.seed()),
+            tracker: None,
         }
     }
 
@@ -266,8 +271,10 @@ impl<S: LweScheme> Client<S> {
             generation: self.epoch.generation.wrapping_add(1),
         };
         let matrix = expand_public_matrix::<S>(&public.params);
+        let rule = self.settle_rule();
         *self = Self::from_parts(public, matrix, pin);
         self.epoch = epoch;
+        self.set_settle_rule(rule);
     }
 
     /// `StalenessUpdate(F, trans)` (paper §4): fold `t`'s entries into
@@ -289,7 +296,13 @@ impl<S: LweScheme> Client<S> {
             });
         }
         let bounds = bounds_of(&self.params);
-        self.staleness.apply(t, &bounds)?;
+        match self.tracker.as_mut() {
+            Some(tracker) => {
+                self.staleness
+                    .apply_observed(t, &bounds, |cell, change| tracker.observe(cell, change))?;
+            }
+            None => self.staleness.apply(t, &bounds)?,
+        }
         self.version = t.version();
         Ok(())
     }
@@ -626,17 +639,38 @@ impl<S: LweScheme> Client<S> {
     /// The multiply-adds spent: `n` per settled cell plus one repair per
     /// (queued prepared pair, settled cell).
     pub fn settle_cells(&mut self, cells: &[CellId]) -> Result<usize, UipirError> {
+        Ok(self.settle_impl(cells, None)?.1)
+    }
+
+    /// [`Client::settle_cells`], additionally keeping `in_hand` (the query
+    /// being finished) valid: a precomputed one has its `c` repaired and
+    /// both kinds adopt the new epoch and pin. Returns `(cells settled,
+    /// multiply-adds)`; the latter counts the in-hand repair too.
+    fn settle_impl(
+        &mut self,
+        cells: &[CellId],
+        in_hand: Option<&mut Pending>,
+    ) -> Result<(usize, usize), UipirError> {
         let deltas = self.staleness.settle(cells);
         if deltas.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
-        let spent = match self.fold_into_hint(&deltas) {
+        let mut spent = match self.fold_into_hint(&deltas) {
             Ok(spent) => spent,
             Err(e) => {
                 self.staleness.reinsert(&deltas);
+                self.resync_tracker();
                 return Err(e);
             }
         };
+        if let Some(tracker) = self.tracker.as_mut() {
+            for d in &deltas {
+                tracker.left(CellId {
+                    record: d.record,
+                    cell: d.cell,
+                });
+            }
+        }
         self.epoch = self.epoch.bumped();
         if self.staleness.is_empty() {
             self.pin = Some(self.version);
@@ -644,7 +678,130 @@ impl<S: LweScheme> Client<S> {
         } else {
             self.pin = None;
         }
-        Ok(spent)
+        if let Some(p) = in_hand {
+            if let PendingSecret::Prepared(state) = &mut p.secret {
+                repair_prepared_state(&self.params, state, &deltas);
+                spent = spent.saturating_add(deltas.len());
+            }
+            p.epoch = self.epoch;
+            p.pin = self.pin;
+        }
+        Ok((deltas.len(), spent))
+    }
+
+    /// Rebuild the rule's bookkeeping from `F` (counts restart at zero):
+    /// only after a failed settle, which cannot happen for entries this
+    /// client validated itself.
+    fn resync_tracker(&mut self) {
+        if let Some(tracker) = &self.tracker {
+            let rule = tracker.rule();
+            self.tracker = Some(SettleTracker::new(
+                rule,
+                self.params.layout().records_per_row(),
+                &self.staleness,
+            ));
+        }
+    }
+
+    /// Opt in to (or, with `None`, out of) the per-cell break-even rule
+    /// `BE(θ)` ([`SettleRule`]), applied by [`Client::finish_counted`].
+    /// Cells that are already stale start counting from now. The rule is
+    /// client-local state; nothing about it is sent, and
+    /// [`Client::public_staleness`] (all a [`crate::PinPolicy`] sees) does
+    /// not depend on it. Existing [`crate::PinPolicy`] types keep working
+    /// unchanged next to it.
+    pub fn set_settle_rule(&mut self, rule: Option<SettleRule>) {
+        self.tracker = rule.map(|r| {
+            SettleTracker::new(r, self.params.layout().records_per_row(), &self.staleness)
+        });
+    }
+
+    /// The per-cell rule in force, if any.
+    pub fn settle_rule(&self) -> Option<SettleRule> {
+        self.tracker.as_ref().map(SettleTracker::rule)
+    }
+
+    /// The full online decode with the per-cell rule applied and exact op
+    /// counts: for the cells this query would touch for the `θ`-th time,
+    /// settle them first ([`Client::settle_cells`] semantics, including the
+    /// epoch bump, so every *other* in-flight precomputed query is
+    /// rejected, and the repair of `p` itself if it is a precomputed one),
+    /// then `Rewind` ([`TouchModel::Full`] runs the full
+    /// [`crate::rewind::rewind`], [`TouchModel::Restricted`], and the
+    /// no-rule default, the restricted one), `Recover`, `Replay`, and
+    /// finally count the touch. Equals [`Client::finish`] in its output.
+    /// With no rule set nothing is settled and only the restricted
+    /// `rewind_madds` is reported.
+    ///
+    /// `p` is updated in place when a settle happens (it adopts the new
+    /// hint epoch) so it stays finishable; it is not otherwise changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::finish`]; every check runs before anything is settled,
+    /// so an error leaves the client unchanged.
+    pub fn finish_counted(
+        &mut self,
+        p: &mut Pending,
+        a: &ServerAnswer,
+    ) -> Result<Finished, UipirError> {
+        self.check_pending(p)?;
+        self.check_answer(a)?;
+        self.check_placement(a, false)?;
+        let layout = self.params.layout();
+        let rows = layout.rows() as usize;
+        if p.query.as_slice().len() != rows {
+            return Err(UipirError::LengthMismatch {
+                what: "query",
+                expected: rows,
+                got: p.query.as_slice().len(),
+            });
+        }
+
+        let due = match self.tracker.as_mut() {
+            Some(tracker) => tracker.due(p.index),
+            None => Vec::new(),
+        };
+        let (settled_cells, settle_madds) = self.settle_impl(&due, Some(p))?;
+
+        let mut ans = a.answer.clone();
+        let full = matches!(
+            self.tracker.as_ref().map(|t| t.rule().touch),
+            Some(TouchModel::Full)
+        );
+        let rewind_madds = if full {
+            rewind(
+                &layout,
+                p.query.as_slice(),
+                &self.staleness,
+                ans.as_mut_slice(),
+            )?
+        } else {
+            rewind_restricted(
+                &layout,
+                p.query.as_slice(),
+                &self.staleness,
+                ans.as_mut_slice(),
+                p.index,
+            )?
+        };
+        let v = self.recover_pending(p, &ans)?;
+        let record = replay(
+            &v,
+            self.staleness.record(p.index),
+            self.params.config().plaintext_bits(),
+        );
+        if let Some(tracker) = self.tracker.as_mut() {
+            tracker.touch(p.index);
+        }
+        Ok(Finished {
+            record,
+            counts: FinishCounts {
+                rewind_madds,
+                settled_cells,
+                settle_madds,
+            },
+        })
     }
 
     /// Move the pin to the current version by patching the hint locally
@@ -671,6 +828,9 @@ impl<S: LweScheme> Client<S> {
         let deltas = self.staleness.to_cell_deltas();
         let spent = self.fold_into_hint(&deltas)?;
         self.staleness.clear();
+        if let Some(tracker) = self.tracker.as_mut() {
+            tracker.clear();
+        }
         self.pin = Some(self.version);
         self.anchor = self.version;
         self.epoch = self.epoch.bumped();
@@ -696,6 +856,9 @@ impl<S: LweScheme> Client<S> {
                 expected: self.version,
                 got: version,
             });
+        }
+        if let Some(tracker) = self.tracker.as_mut() {
+            tracker.clear();
         }
         self.hint = hint;
         self.pin = Some(version);
