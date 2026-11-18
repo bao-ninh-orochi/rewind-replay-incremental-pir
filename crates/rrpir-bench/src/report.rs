@@ -1308,8 +1308,8 @@ fn section_t7(source: &dyn CsvSource) -> Section {
             "T7a",
             &format!("{TITLE}: policies, ops mode"),
             "Exact counts, no LWE: one account is one record, a balance change rewrites its `k` \
-             cells (counts are per-account counters times `k`). Per-cell rows use the cancel-free \
-             model, whole-state rows net semantics; `-` = not computed (the whole-state optimum \
+             cells (counts are per-account counters times `k`). Per-cell rows use the stale-until-settled \
+             (cancel-free) model, whole-state rows net semantics; `-` = not computed (the whole-state optimum \
              is `O(T^2)`). See `docs/t7-trace.md`.",
             "t7",
             T7_OPS_COLUMNS,

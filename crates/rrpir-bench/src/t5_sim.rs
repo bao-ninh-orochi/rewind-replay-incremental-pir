@@ -51,9 +51,10 @@
 //! lands back on the *pinned* value removes the cell from the support,
 //! mirroring `Staleness`'s "a delta back to zero drops the entry" — the
 //! whole-state engine and [`opt_dp`] use these *net* semantics. The per-cell
-//! engine and optimum use the cancel-free model of N1 R2 (see
-//! [`crate::cell_sim`]). The trace model of T7 gives every change a fresh
-//! value, so there the two coincide.
+//! engine and optimum use the stale-until-settled ("cancel-free") model of
+//! N1 R2, the one the real `BE(θ)` counts in (see [`crate::cell_sim`]). The
+//! trace model of T7 gives every change a fresh value, so there the two
+//! coincide.
 //!
 //! # Complexity
 //!

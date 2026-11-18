@@ -81,7 +81,9 @@ maintenance is excluded (common to every schedule that keeps `F`).
 `O(T^2)` DP (`t5_sim::opt_dp`), run only if `candidate boundaries x writes <=
 --opt-dp-limit` (default 6e10, about 110 s per price triple), else `-`. It runs on the day
 trace and is skipped on the week unless the limit is raised (about 26 minutes per price
-triple). Semantics: whole-state rows net, per-cell rows cancel-free; the two semantics
+triple). Semantics: whole-state rows net, per-cell rows stale-until-settled (`cancel-free`:
+a cell stays stale until settled, whatever its net change, the model in which `BE(θ)` is
+`2 − 1/θ` competitive and in which the real client's counts run); the two semantics
 coincide on this trace (no change returns a cell to a value it had at its pin), which is a
 statement about the *models*, not about the optima.
 

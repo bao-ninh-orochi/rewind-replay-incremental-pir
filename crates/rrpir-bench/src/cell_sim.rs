@@ -14,8 +14,10 @@
 //!
 //! # Statement (the cost model, N1 R2)
 //!
-//! A change makes its cell stale (and a change to an already stale cell does
-//! not reset anything). A query touching a stale cell pays rent `π_R` for it;
+//! A change makes its cell stale, and it stays stale until it is settled,
+//! whatever its net change (the *stale-until-settled* model; a change to an
+//! already stale cell does not reset anything). A query touching a stale cell
+//! pays rent `π_R` for it;
 //! settling a cell costs `π_S` and makes it fresh until its next change; a
 //! schedule may settle any cell at any time. `BE(θ)`: a stale cell counts the
 //! queries that touched it; when a query would touch it for the `θ`-th time
@@ -23,16 +25,27 @@
 //! rented `θ − 1` times and then bought). Which cells a query touches is the
 //! [`crate::t5_sim::Model`]'s touch model, as in `t5_sim`.
 //!
-//! **Cancellation semantics (explicit).** The model is *cancel-free*: every
-//! change leaves its cell stale until settled, whatever its value. The real
-//! `F` drops an entry when changes cancel (a cell returning to its pinned
-//! value). The two coincide whenever no cell returns to a value it already
-//! has at its pin; T7's trace model gives every change a fresh pseudorandom
-//! balance, so cancellation is negligible there (and the cross-check test
-//! below uses such changes). On T5's `hot-set-returning` trace, which cancels
-//! on purpose, the per-cell rows are therefore for the cancel-free model, and
-//! the whole-state rows (`crate::t5_sim`) for net semantics; the CSV says so
-//! in its `semantics` column.
+//! **Which model each row uses (explicit).** Every per-cell row (`per-cell-*`,
+//! the guarded ones, and the per-cell optimum) is the stale-until-settled
+//! model, which the CSV calls `semantics = cancel-free`: every change leaves
+//! its cell stale until settled, whatever its value, and a stale cell pays
+//! rent on every touch, whether or not its `F` entry has cancelled. Only the
+//! whole-state rows (`eager`, `deferred`, `never`, `whole-be`,
+//! `crate::t5_sim`) use *net* semantics (a change back to the pinned value
+//! leaves `F`; `semantics = net`). There is no per-cell mode that mimics
+//! cancellation: the real client's `F` drops cancelled entries, so the real
+//! client (`rrpir_uipir::SettleRule`) makes exactly this model's settle
+//! decisions but *pays* less, rent only for cells in `F` and nothing for a
+//! cancelled cell that falls due (it is retired for free). Its cost is thus
+//! at most these rows' cost, with equality whenever no cell returns to a
+//! value it already has at its pin. T7's trace model gives every change a
+//! fresh pseudorandom balance, so cancellation is negligible there, and the
+//! cross-check test below uses such changes (bumps by one) so that the real
+//! counts equal the model's. On T5's `hot-set-returning` trace, which cancels
+//! on purpose, the per-cell rows are therefore an upper bound on what the
+//! real client pays. The competitive guarantee (`2 − 1/θ` against the
+//! optimum below) is proved in, and holds for, this model; the real client's
+//! cost is dominated by the model's (`rrpir-uipir/tests/break_even.rs`).
 //!
 //! **The storage guard is outside this model.** [`Guard`] caps `|supp F|` and
 //! forces settles (or a fresh hint) that are not paid for by rent, so a
@@ -176,7 +189,8 @@ impl Rule {
     }
 
     /// Does this rule use the net-change semantics of the whole-state engine
-    /// (`true`) or the cancel-free per-cell model (`false`)?
+    /// (`true`) or the stale-until-settled ("cancel-free") per-cell model
+    /// (`false`)?
     pub fn net_semantics(&self) -> bool {
         !matches!(self, Rule::CellBreakEven(_) | Rule::Guarded { .. })
     }
@@ -200,8 +214,8 @@ pub fn simulate_rule(events: &[Ev<'_>], model: &Model, rule: Rule) -> SimResult 
     }
 }
 
-/// `BE(θ)` over `events`, per unit, with the cancel-free semantics of the
-/// module docs. `θ = ` [`THETA_NEVER`] never settles, `θ ≤ 1` settles a cell
+/// `BE(θ)` over `events`, per unit, in the stale-until-settled (cancel-free)
+/// model of the module docs. `θ = ` [`THETA_NEVER`] never settles, `θ ≤ 1` settles a cell
 /// at its first touch. Counts are in cells (`× weight`); `pin_moves` is `0`.
 pub fn simulate_cell_be(events: &[Ev<'_>], model: &Model, theta: u64) -> SimResult {
     simulate_cell_guarded(events, model, theta, None)
@@ -580,8 +594,10 @@ mod tests {
     /// `finish_counted`, real LWE at a tiny shape) and `simulate_cell_be`
     /// see the same event stream, and agree on the rent and the settled
     /// cells, for both backends (`ℓ = 1` and `ℓ = 3`), both touch models and
-    /// several thresholds. Changes bump a cell by one, so no change cancels
-    /// (the cancel-free model of the module docs applies).
+    /// several thresholds. Changes bump a cell by one, so no change cancels:
+    /// the real client's counts then equal the stale-until-settled model's
+    /// exactly (with cancellations the real client only pays less, which
+    /// `rrpir-uipir/tests/break_even.rs` checks against its own model).
     fn cross_check<S: rrpir_lwe::LweScheme>(
         seed: u64,
         theta: u64,

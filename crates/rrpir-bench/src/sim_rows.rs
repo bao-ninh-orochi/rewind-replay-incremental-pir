@@ -16,8 +16,8 @@
 //! `policy` ([`Rule::name`]), `theta` (`BE(θ)` only), `touch`
 //! (`full`/`restricted`), `ell`, `weight` (cells per unit), `semantics`
 //! (`net`: a change back to the pinned value leaves `F`, the whole-state
-//! engine; `cancel-free`: every change leaves its cell stale, the per-cell
-//! model — see [`crate::cell_sim`]), `queries`, `first_move_at`,
+//! engine; `cancel-free`: every change leaves its cell stale until settled,
+//! the per-cell stale-until-settled model — see [`crate::cell_sim`]), `queries`, `first_move_at`,
 //! `first_move_query`, `moves` (whole-state pin moves), `maintain_entries`
 //! (`F` entries added; `0` for `eager`, which keeps no `F`), `rewind_ops`
 //! (stale cells rented), `settled_cells`, `settle_ops` (`n` multiply-adds
