@@ -70,6 +70,16 @@ use std::collections::HashMap;
 /// version, where `P` is the running sum since the index's base.
 type Points = Vec<(u32, i32)>;
 
+/// A validated, not-yet-applied [`ArchiveIndex::ingest`]: the running sums
+/// one transcript would write. Produced only by [`ArchiveIndex::prepare`],
+/// consumed by [`ArchiveIndex::commit`].
+#[derive(Clone, Debug)]
+pub struct IngestPlan {
+    from_latest: u32,
+    version: u32,
+    updates: Vec<(u32, u32, i32)>,
+}
+
 /// The client-side running-sum index (paper §6.1): for each `(record,
 /// cell)` that has changed within the retained window, the sorted points
 /// at which it changed. Backs [`crate::TimeTravelClient`]'s as-of lookups
@@ -107,6 +117,21 @@ impl ArchiveIndex {
     /// never a panic, ONR-005). On any error the index is left completely
     /// unchanged.
     pub fn ingest(&mut self, t: &Transcript, b: &TranscriptBounds) -> Result<(), TtError> {
+        let plan = self.prepare(t, b)?;
+        self.commit(plan)
+    }
+
+    /// Phase one of [`ArchiveIndex::ingest`], without mutating anything:
+    /// run every check `ingest` runs and return the resulting running sums
+    /// as an [`IngestPlan`] for [`ArchiveIndex::commit`]. Lets a caller
+    /// that must also advance *another* structure in lockstep (see
+    /// [`crate::TimeTravelClient::apply_transcript`]) validate against this
+    /// index's bound first, so a rejection here leaves both untouched.
+    ///
+    /// # Errors
+    ///
+    /// Exactly [`ArchiveIndex::ingest`]'s.
+    pub fn prepare(&self, t: &Transcript, b: &TranscriptBounds) -> Result<IngestPlan, TtError> {
         let expected = self.latest + 1;
         if t.version() != expected {
             return Err(TtError::VersionMismatch {
@@ -117,16 +142,16 @@ impl ArchiveIndex {
         t.validate(b)?;
         let modulus: i64 = 1i64 << u64::from(b.plaintext_bits);
 
-        // Pass 1: compute every new running sum and check it stays
-        // within (-p,p) -- the same bound rrpir_uipir::Staleness::apply
-        // enforces on F, since P(t) telescopes to a real cell difference
-        // for any honest history (see the module docs) -- before writing
-        // anything (ONR-005 atomicity, mirroring Staleness::apply's own
-        // two-pass structure). This is strictly tighter than an `i32`
-        // overflow check: two individually canonical transcripts (each
-        // with |delta| < p) can still sum to something within `i32` but
-        // outside `(-p,p)`, which no consistent single-database history
-        // could ever produce.
+        // Compute every new running sum and check it stays within (-p,p)
+        // -- the same bound rrpir_uipir::Staleness::apply enforces on F,
+        // since P(t) telescopes to a real cell difference for any honest
+        // history (see the module docs) -- before anything is written
+        // (ONR-005 atomicity, mirroring Staleness::apply's own two-pass
+        // structure). This is strictly tighter than an `i32` overflow
+        // check: two individually canonical transcripts (each with
+        // |delta| < p) can still sum to something within `i32` but outside
+        // `(-p,p)`, which no consistent single-database history could ever
+        // produce.
         let mut updates = Vec::with_capacity(t.entries().len());
         for e in t.entries() {
             let prior = self
@@ -144,17 +169,42 @@ impl ArchiveIndex {
                 })?;
             updates.push((e.record, e.cell, sum));
         }
+        Ok(IngestPlan {
+            from_latest: self.latest,
+            version: expected,
+            updates,
+        })
+    }
 
-        // Pass 2: commit. Cannot fail.
-        for (record, cell, sum) in updates {
+    /// Phase two of [`ArchiveIndex::ingest`]: write a plan
+    /// [`ArchiveIndex::prepare`] returned, advancing `latest`.
+    ///
+    /// Cannot fail for a plan prepared from this index's current state
+    /// (nothing is recomputed; it only appends). The version check exists
+    /// so that a plan which went stale -- the index advanced after it was
+    /// prepared -- is refused untouched rather than corrupting the
+    /// append-only point lists.
+    ///
+    /// # Errors
+    ///
+    /// [`TtError::VersionMismatch`] if the index is no longer at the
+    /// version the plan was prepared from; the index is left unchanged.
+    pub fn commit(&mut self, plan: IngestPlan) -> Result<(), TtError> {
+        if plan.from_latest != self.latest {
+            return Err(TtError::VersionMismatch {
+                expected: plan.from_latest,
+                got: self.latest,
+            });
+        }
+        for (record, cell, sum) in plan.updates {
             self.by_record
                 .entry(record)
                 .or_default()
                 .entry(cell)
                 .or_default()
-                .push((t.version(), sum));
+                .push((plan.version, sum));
         }
-        self.latest = expected;
+        self.latest = plan.version;
         Ok(())
     }
 
@@ -313,6 +363,36 @@ mod tests {
         assert_eq!(idx.suffix(0, 5).unwrap(), Vec::new());
         assert!(idx.change_versions(0).is_empty());
         assert_eq!(idx.points(), 0);
+    }
+
+    #[test]
+    fn prepare_writes_nothing_and_a_stale_plan_is_refused_by_commit() {
+        let mut srv = server();
+        let mut idx = ArchiveIndex::new(0);
+        let t1 = srv
+            .apply_batch(&[rrpir_uipir::Update {
+                index: 0,
+                value: vec![1, 0, 0],
+            }])
+            .unwrap();
+        let plan = idx.prepare(&t1, &bounds()).unwrap();
+        // Preparing is a pure check: the index is untouched.
+        assert_eq!(idx.latest(), 0);
+        assert_eq!(idx.points(), 0);
+
+        // Commit the plan; the same plan is now stale and must be refused
+        // without touching the index.
+        idx.commit(plan.clone()).unwrap();
+        assert_eq!(idx.latest(), 1);
+        let points = idx.points();
+        assert_eq!(
+            idx.commit(plan),
+            Err(TtError::VersionMismatch {
+                expected: 0,
+                got: 1
+            })
+        );
+        assert_eq!((idx.latest(), idx.points()), (1, points));
     }
 
     #[test]

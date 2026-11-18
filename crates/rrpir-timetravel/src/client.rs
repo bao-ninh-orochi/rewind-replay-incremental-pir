@@ -44,8 +44,11 @@
 //!   and [`TimeTravelClient::join`] both start them at the same version,
 //!   and [`TimeTravelClient::apply_transcript`] is the *only* place
 //!   either one changes after that, so `index.latest() == inner.version()`
-//!   is an invariant good for the whole struct's lifetime — see that
-//!   method's doc comment for why its second step cannot fail.
+//!   is an invariant good for the whole struct's lifetime. That method is
+//!   two-phase (validate against the index's bound, let `inner` validate
+//!   and apply against its own, then commit the index), so a transcript one
+//!   side rejects leaves both sides untouched; there is no `.expect` on
+//!   caller-supplied data.
 //! - **`join` bypasses `inner` entirely for validation.** A newly joining
 //!   client cannot yet trust anything decoded through its own (freshly
 //!   downloaded) hint, so the archive slice is checked against `inner`'s
@@ -144,22 +147,42 @@ impl<C: IndexReader> TimeTravelClient<C> {
     /// [`TimeTravelClient::reach`] always extends together with `inner`'s
     /// version.
     ///
+    /// Two-phase, so a rejection from *either* side leaves *both*
+    /// untouched: (1) check `inner` and the index are in lockstep;
+    /// (2) [`ArchiveIndex::prepare`] validates `t` against the index's
+    /// bound (running sums relative to the archive base) without writing;
+    /// (3) `inner`'s own [`IndexReader::apply_transcript`] validates `t`
+    /// against *its* bound (sums relative to the pin) and, being atomic,
+    /// writes only on success; (4) only then [`ArchiveIndex::commit`] the
+    /// already-validated plan. The two bounds differ after a pin move (`F`
+    /// restarts from zero, the index's sums do not), so a canonical
+    /// transcript can satisfy one and not the other; checking only one
+    /// before mutating is what used to panic here.
+    ///
     /// # Errors
     ///
     /// [`TtError::Desynchronized`] if `index.latest() != inner.version()`
-    /// — checked first, before either side is touched. This can only
-    /// happen if a caller advanced `inner` directly through
-    /// [`TimeTravelClient::inner_mut`] (e.g. calling its own
-    /// `apply_transcript`) instead of coming through this method; see
-    /// that method's doc comment for which operations are safe to run
-    /// through it instead. Otherwise, any error `inner`'s own
-    /// [`IndexReader::apply_transcript`] returns — the untrusted-input
-    /// boundary, checked next, so on error neither `inner` nor the index
-    /// changes. (Given both checks pass, the index's own
-    /// [`ArchiveIndex::ingest`] call that follows validates against the
-    /// exact same bounds and expects the exact same next version, so it
-    /// cannot itself fail; see the module docs' invariant.)
+    /// — checked first, before either side is touched; only reachable by
+    /// advancing `inner` directly through [`TimeTravelClient::inner_mut`].
+    /// Otherwise any
+    /// [`ArchiveIndex::prepare`] error
+    /// ([`TtError::RunningSumOutOfRange`], [`TtError::VersionMismatch`],
+    /// a malformed transcript), or any error `inner`'s own
+    /// [`IndexReader::apply_transcript`] returns. On every error neither
+    /// `inner` nor the index has changed.
     pub fn apply_transcript(&mut self, t: &Transcript) -> Result<(), TtError> {
+        self.check_in_step()?;
+        let bounds = self.bounds();
+        let plan = self.index.prepare(t, &bounds)?;
+        self.inner.apply_transcript(t)?;
+        // `plan` was prepared from this very index state and nothing has
+        // touched the index since, so this cannot be refused.
+        self.index.commit(plan)
+    }
+
+    /// [`TtError::Desynchronized`] unless `index.latest() == inner.version()`
+    /// -- the invariant every method below relies on.
+    fn check_in_step(&self) -> Result<(), TtError> {
         let index_latest = self.index.latest();
         let inner_version = self.inner.version();
         if index_latest != inner_version {
@@ -168,12 +191,6 @@ impl<C: IndexReader> TimeTravelClient<C> {
                 inner_version,
             });
         }
-        self.inner.apply_transcript(t)?;
-        let bounds = self.bounds();
-        self.index.ingest(t, &bounds).expect(
-            "checked index.latest() == inner.version() above, and inner.apply_transcript \
-             just accepted t at that same version under the same bounds, so ingest cannot fail",
-        );
         Ok(())
     }
 

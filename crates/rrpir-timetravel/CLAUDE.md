@@ -52,10 +52,17 @@ src/
   `apply_transcript`); `apply_transcript` therefore checks
   `index.latest() == inner.version()` itself, first, and returns
   `TtError::Desynchronized` rather than assuming it (test:
-  `direct_inner_apply_is_reported_not_panicking`) — only *given* that
-  check has already passed does its second step (`index.ingest`)
-  `.expect()` rather than propagate an error; see that method's doc
-  comment. `inner_mut()`'s own doc comment lists which operations are
+  `direct_inner_apply_is_reported_not_panicking`).
+  **`apply_transcript` is two-phase and never `.expect`s.** `inner` bounds
+  a running sum relative to its *pin* (`Staleness::apply`), the index
+  relative to the archive *base*, and the two differ after a pin move, so
+  a canonical transcript can pass one and fail the other. It therefore runs
+  `ArchiveIndex::prepare` (pure validation), then `inner.apply_transcript`
+  (atomic), then `ArchiveIndex::commit`; whichever side rejects, neither
+  has changed (test: `tests/validation.rs`,
+  `malformed_transcript_after_a_pin_move_is_a_typed_error_and_changes_nothing`).
+  Any new method that must advance both sides has to follow the same
+  order. `inner_mut()`'s own doc comment lists which operations are
   safe to run through it (queries, pin moves, resize/growth) and which
   are not (transcripts — always go through
   `TimeTravelClient::apply_transcript`).

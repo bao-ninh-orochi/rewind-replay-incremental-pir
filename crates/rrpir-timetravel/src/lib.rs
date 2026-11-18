@@ -9,4 +9,4 @@ pub mod index;
 pub use archive::VersionArchive;
 pub use client::TimeTravelClient;
 pub use error::TtError;
-pub use index::ArchiveIndex;
+pub use index::{ArchiveIndex, IngestPlan};
