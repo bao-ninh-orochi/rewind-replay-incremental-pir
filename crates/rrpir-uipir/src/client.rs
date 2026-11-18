@@ -82,7 +82,7 @@ use crate::policy::PublicStaleness;
 use crate::replay::replay;
 use crate::rewind::{rewind, rewind_restricted};
 use crate::server::{GrowthEvent, ServerAnswer, SetupPublic};
-use crate::settle::{FinishCounts, Finished, SettleRule, SettleTracker, TouchModel};
+use crate::settle::{Due, FinishCounts, Finished, SettleRule, SettleTracker, TouchModel};
 use crate::staleness::{CellId, Staleness, Transition};
 use crate::transcript::{Transcript, bounds_of};
 use rand::CryptoRng;
@@ -247,15 +247,11 @@ impl GuardState {
         }
     }
 
-    /// Feed one `F` membership change. Every entry advances the tracker's
-    /// (otherwise unused) touch counter, so each entry has a distinct `snap`
-    /// and a cell that left `F` and re-entered is told apart from its old
-    /// queue entry, which becomes a tombstone: arrival order stays exact.
+    /// Feed one `F` membership change: the guard's order is the rule's
+    /// (a cell keeps its place across cancellation and re-entry; see
+    /// [`SettleTracker::observe`]).
     fn observe(&mut self, cell: CellId, change: Transition) {
         self.order.observe(cell, change);
-        if change == Transition::Entered {
-            self.order.touch(0);
-        }
     }
 }
 
@@ -410,7 +406,7 @@ impl<S: LweScheme> Client<S> {
         if excess == 0 {
             return Ok(GuardCounts::default());
         }
-        let cells = g.order.pop_oldest(excess);
+        let cells = g.order.pop_oldest(excess, &self.staleness);
         let (settled_cells, settle_madds) = self.settle_impl(&cells, None)?;
         let counts = GuardCounts {
             runs: 1,
@@ -769,6 +765,9 @@ impl<S: LweScheme> Client<S> {
     ) -> Result<(usize, usize), UipirError> {
         let deltas = self.staleness.settle(cells);
         if deltas.is_empty() {
+            // Nothing in `F` to fold in; a named cell that was tracked while
+            // cancelled is settled for free (its count ends, as in the model).
+            self.forget_cells(cells);
             return Ok((0, 0));
         }
         let mut spent = match self.fold_into_hint(&deltas) {
@@ -779,18 +778,7 @@ impl<S: LweScheme> Client<S> {
                 return Err(e);
             }
         };
-        for d in &deltas {
-            let cell = CellId {
-                record: d.record,
-                cell: d.cell,
-            };
-            if let Some(tracker) = self.tracker.as_mut() {
-                tracker.left(cell);
-            }
-            if let Some(g) = self.guard.as_mut() {
-                g.order.left(cell);
-            }
-        }
+        self.forget_cells(cells);
         self.epoch = self.epoch.bumped();
         if self.staleness.is_empty() {
             self.pin = Some(self.version);
@@ -807,6 +795,20 @@ impl<S: LweScheme> Client<S> {
             p.pin = self.pin;
         }
         Ok((deltas.len(), spent))
+    }
+
+    /// The named cells were settled: end their counts (and their places in
+    /// the guard's order). A named cell that was cancelled, hence not in `F`
+    /// and not folded into the hint, ends its count too.
+    fn forget_cells(&mut self, cells: &[CellId]) {
+        for &cell in cells {
+            if let Some(tracker) = self.tracker.as_mut() {
+                tracker.forget(cell);
+            }
+            if let Some(g) = self.guard.as_mut() {
+                g.order.forget(cell);
+            }
+        }
     }
 
     /// `F` was cleared by a whole-state move: forget every tracked cell.
@@ -839,7 +841,8 @@ impl<S: LweScheme> Client<S> {
 
     /// Opt in to (or, with `None`, out of) the per-cell break-even rule
     /// `BE(θ)` ([`SettleRule`]), applied by [`Client::finish_counted`].
-    /// Cells that are already stale start counting from now. The rule is
+    /// Cells that are already stale start counting from now (a cell that
+    /// has cancelled before the rule is set is not known to it). The rule is
     /// client-local state; nothing about it is sent, and
     /// [`Client::public_staleness`] (all a [`crate::PinPolicy`] sees) does
     /// not depend on it. Existing [`crate::PinPolicy`] types keep working
@@ -856,8 +859,12 @@ impl<S: LweScheme> Client<S> {
     }
 
     /// The full online decode with the per-cell rule applied and exact op
-    /// counts: for the cells this query would touch for the `θ`-th time,
-    /// settle them first ([`Client::settle_cells`] semantics, including the
+    /// counts: for the cells this query would touch for the `θ`-th time
+    /// (counted in the stale-until-settled model of [`crate::settle`]: a
+    /// cell whose `F` entry cancelled is still counted), those nonzero in
+    /// `F` are settled first and those back at zero are *retired* for free
+    /// ([`FinishCounts::retired_cells`]; nothing to patch, the hint is
+    /// untouched). A settle is [`Client::settle_cells`] semantics, including the
     /// epoch bump, so every *other* in-flight precomputed query is
     /// rejected, and the repair of `p` itself if it is a precomputed one),
     /// then `Rewind` ([`TouchModel::Full`] runs the full
@@ -893,10 +900,11 @@ impl<S: LweScheme> Client<S> {
         }
 
         let due = match self.tracker.as_mut() {
-            Some(tracker) => tracker.due(p.index),
-            None => Vec::new(),
+            Some(tracker) => tracker.due(p.index, &self.staleness),
+            None => Due::default(),
         };
-        let (settled_cells, settle_madds) = self.settle_impl(&due, Some(p))?;
+        let retired_cells = due.retired;
+        let (settled_cells, settle_madds) = self.settle_impl(&due.settle, Some(p))?;
 
         let mut ans = a.answer.clone();
         let full = matches!(
@@ -933,6 +941,7 @@ impl<S: LweScheme> Client<S> {
             counts: FinishCounts {
                 rewind_madds,
                 settled_cells,
+                retired_cells,
                 settle_madds,
             },
         })

@@ -95,9 +95,12 @@ A·(D_now − F)`; it then has no single-version pin (`Client::pin` is `None`).
 The [`policy`](crate::policy) module implements the break-even (ski-rental)
 rule that decides when to move the whole pin; the [`settle`](crate::settle)
 module implements its per-cell form `BE(θ)` (`SettleRule`,
-`Client::finish_counted`), which also returns exact operation counts, and
-`Client::read_current_lazy` is the second, secret-side form of the
-correction.
+`Client::finish_counted`), which also returns exact operation counts. `BE(θ)`
+counts in the *stale-until-settled* model: a cell's count runs from its first
+change after its last settle, through any cancellation of its `F` entry; a cell
+due while cancelled is *retired* for free, and the client never pays more than
+the model does. `Client::read_current_lazy` is the second, secret-side form of
+the correction.
 
 ## Module map
 

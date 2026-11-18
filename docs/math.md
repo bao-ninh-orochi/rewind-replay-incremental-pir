@@ -143,6 +143,28 @@ and this crate tests directly against `PinPolicy::BreakEven`:
 - "for a single changed cell the rule is 2-competitive" —
   `tests/policy.rs::break_even_is_2_competitive_for_a_single_cell`.
 
+### The per-cell rule `BE(θ)` (N1 R2): the stale-until-settled model
+
+Each stale cell is rented (one multiply-add per `Rewind` that touches it) `θ − 1`
+times, then settled (`n` multiply-adds, or price `θ` in units of rent) on the `θ`-th
+touch; its cost is at most `2 − 1/θ` times the best offline schedule, per cell and
+hence in total. The theorem is proved in the *stale-until-settled* model: a cell is
+stale from its first change after its last settle until it is settled, whatever its
+net change, and every query that would touch it if it were stale (every query, or
+every query of its residue class) is a touch. The client keeps this model's
+counters (`rrpir-uipir/src/settle.rs`) while `F` still drops cancelled entries: a
+count is not reset when the entry cancels or returns, rent is paid only for cells in
+`F`, and a cell due at zero is *retired* for free (nothing to patch). The real
+client's rent-plus-settle cost is therefore at most the model's on the same
+sequence. A rule that restarted the count on cancellation would be unbounded against
+the optimum (a cell that keeps leaving and re-entering `F` would be rented for ever).
+
+**Tested by**: `tests/cancellation.rs` (the leaving/re-entering family: settled by the
+`θ`-th touch, `≤ θ − 1` rents per count),
+`tests/break_even.rs::be_agrees_with_the_reference_simulator` (explicit per-cell
+counters, with cancellations), `real_cost_is_dominated_by_the_model_and_the_model_is_competitive`,
+`a_cancelled_cell_is_retired_for_free_and_restarts_after`.
+
 ## §3.2/§5 (incremental index PIR, `rrpir-iipir`)
 
 Paper §3.2 states the IIPIR syntax; §5 states what the reduction from a UIPIR

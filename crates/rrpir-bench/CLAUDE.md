@@ -87,8 +87,10 @@ Invariants to keep:
   runs the real client and the simulator on one event stream and demands
   identical rent and settled-cell counts — keep it passing when either side
   changes. Whole-state code uses net semantics (a change back to the pinned
-  value leaves `F`), per-cell code the cancel-free model of N1 R2; the
-  `semantics` column says which. Costs are in cells times `Model::weight`
+  value leaves `F`), per-cell code the stale-until-settled ("cancel-free")
+  model of N1 R2, in which the real `BE(θ)` counts survive an `F` entry
+  cancelling (the real client makes the same decisions and pays no more);
+  the `semantics` column says which. Costs are in cells times `Model::weight`
   (T7 aggregates the `k` cells of an account into one unit). `t5_sim::opt_dp`'s inner loop
   uses a generation-tagged `Vec`, not a `HashMap`/`HashSet`, purely for
   performance at paper-scale trace lengths (`T` in the tens of thousands);
