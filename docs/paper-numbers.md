@@ -103,7 +103,9 @@ just not in the report's own tables.
   `maintain_entries`, `rewind_ops`, `settled_cells`, `settle_ops`, `peak_support`,
   `total_madds`, `total_ns`, `opt_cell_madds`, `opt_whole_madds`, `ratio_cell_opt`,
   `ratio_whole_opt` and the time-triple twins `opt_cell_ns`, `opt_whole_ns`,
-  `ratio_cell_opt_ns`, `ratio_whole_opt_ns` (`-` where not computed). Ratios are
+  `ratio_cell_opt_ns`, `ratio_whole_opt_ns` (`-` where not computed), then the storage-guard
+  columns `guard_cells`, `guard_low_water`, `guard_settled_cells`, `fresh_hints`,
+  `fresh_hint_bytes`, `hint_bytes`, `entry_bits` (see T7; `-` in T5). Ratios are
   rent-plus-settle over the optimum; maintenance is common to every schedule that keeps `F`
   and excluded. This schema replaces the earlier one (`total_cost`, `opt_cost`, `ratio`):
   write to a fresh results directory.
@@ -120,7 +122,12 @@ just not in the report's own tables.
 - **T7** (`t7_trace.csv`, ops mode; the shared policy columns of T5 plus): `trace`, `model`,
   `trace_blocks`, `trace_events`, `accounts_total`, `accounts_seen`, `days`, `q_per_day`,
   `queries_total`, `k_cells`, `opt_dp_ran`, `madds_per_day`, `ns_per_day`,
-  `maintain_per_day`, `rewind_per_day`, `settled_per_day`.
+  `maintain_per_day`, `rewind_per_day`, `settled_per_day`, and, for the storage-guard policies
+  (`--guard-cells`), `guard_settled_per_day`, `fresh_hints_per_day`,
+  `fresh_hint_bytes_per_day`. The shared policy columns gain `guard_cells`,
+  `guard_low_water`, `guard_settled_cells`, `fresh_hints`, `fresh_hint_bytes` (`-` for a policy
+  without a guard), `hint_bytes` and `entry_bits` (`L`, `-` in T5). The guard is outside the
+  competitive model: the optimum columns stay those of the unguarded model.
 - **T7 clock** (`t7_clock.csv`): `trace`, `model`, `blocks`, `days`, `q_per_day`,
   `queries_total`, `k_cells`, `touch`, `strategy`, `theta`, `maintain_entries`, `rewind_cells`,
   `settled_cells`, `settle_madds`, `pin_moves`, `decodes_checked`, `maintain_s`, `rewind_s`,
