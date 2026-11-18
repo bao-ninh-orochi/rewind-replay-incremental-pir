@@ -46,7 +46,7 @@ fn version_errors() {
     tt.prune_before(1).unwrap();
 
     let mut rng = ChaCha20Rng::from_seed([72u8; 32]);
-    let pending = tt.inner_mut().query(0, &mut rng).unwrap();
+    let pending = tt.query(0, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     assert_eq!(
@@ -104,7 +104,7 @@ fn malformed_transcript_after_a_pin_move_is_a_typed_error_and_changes_nothing() 
     tt.apply_transcript(&t1).unwrap();
     // Move the pin to v1: F = empty, but the archive's running sum at
     // (0,0) stays +199 relative to its base (version 0).
-    tt.inner_mut().move_pin_by_patch().unwrap();
+    tt.move_pin_by_patch().unwrap();
 
     // Canonical wire bytes for v2 = { +100 @ (0,0) }: RRT1, version 2,
     // one group, record 0, one cell, cell 0, zigzag(+100) = 0xC8 0x01.

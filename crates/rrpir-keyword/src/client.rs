@@ -219,7 +219,7 @@ impl<S: LweScheme> KeywordClient<S> {
         let mut segments = Vec::with_capacity(self.segments.len());
         for (sigma, seg) in self.segments.iter_mut().enumerate() {
             let local = indices[sigma] % segment_size;
-            segments.push(seg.inner_mut().query(local, rng)?);
+            segments.push(seg.query(local, rng)?);
         }
         Ok(KeywordPending {
             fingerprint,

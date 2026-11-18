@@ -74,7 +74,7 @@ fn check_every_record_and_version(
     let mut checked = 0u32;
     let mut differing = 0u32;
     for record in 0..num_records {
-        let pending = tt.inner_mut().query(record, rng).unwrap();
+        let pending = tt.query(record, rng).unwrap();
         let ans = server.answer(pending.query()).unwrap();
         for t in *tt.reach().start()..=*tt.reach().end() {
             let got = tt.finish_as_of(&pending, &ans, t).unwrap();
@@ -173,9 +173,9 @@ fn theorem_6_1_as_of_correct_across_a_moved_pin() {
         if by_download {
             let (hint, version) = server.current_hint().unwrap();
             let hint = hint.clone();
-            tt.inner_mut().move_pin_by_download(hint, version).unwrap();
+            tt.move_pin_by_download(hint, version).unwrap();
         } else {
-            tt.inner_mut().move_pin_by_patch().unwrap();
+            tt.move_pin_by_patch().unwrap();
         }
         let pin_after_move = tt.inner().pin();
 

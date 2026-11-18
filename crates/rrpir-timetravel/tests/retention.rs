@@ -55,7 +55,7 @@ fn retention_floor_shrinks_reach_and_keeps_values_correct_inside_it() {
     assert_eq!(tt.reach(), 2..=4, "the floor advances, the top does not");
 
     let mut rng = ChaCha20Rng::from_seed([52u8; 32]);
-    let pending = tt.inner_mut().query(0, &mut rng).unwrap();
+    let pending = tt.query(0, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
     for t in 2..=4u32 {
         let got = tt.finish_as_of(&pending, &ans, t).unwrap();
@@ -69,7 +69,7 @@ fn retention_floor_errors_below_floor() {
     tt.prune_before(2).unwrap();
 
     let mut rng = ChaCha20Rng::from_seed([53u8; 32]);
-    let pending = tt.inner_mut().query(0, &mut rng).unwrap();
+    let pending = tt.query(0, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     assert_eq!(
@@ -166,7 +166,7 @@ fn deleted_value_readable_inside_window() {
     tt.apply_transcript(&trans).unwrap();
 
     let mut rng = ChaCha20Rng::from_seed([55u8; 32]);
-    let pending = tt.inner_mut().query(target, &mut rng).unwrap();
+    let pending = tt.query(target, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     let at_cur = tt

@@ -96,7 +96,7 @@ Invariants to keep:
   small `record_bits` keeps `w`, and hence the noise-budget-driven
   `plaintext_bits`, small even as their own capacity grows well past the
   config's own `N`).
-- `TimeTravelClient::move_pin_by_patch` (via `inner_mut()`) always moves
+- `TimeTravelClient::move_pin_by_patch`  always moves
   the pin to the caller's *current* version — there is no way to move it
   to an arbitrary earlier version directly. `t3_timetravel` lands a pin at
   a specific earlier version by interleaving: apply transcripts up to that

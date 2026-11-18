@@ -71,7 +71,7 @@ tt.apply_transcript(&trans).unwrap();
 
 // One query, answered once at the current version...
 let mut rng = rand::rng();
-let pending = tt.inner_mut().query(2, &mut rng).unwrap();
+let pending = tt.query(2, &mut rng).unwrap();
 let answer = server.answer(pending.query()).unwrap();
 
 // ...finishes at the current version, exactly like an ordinary query...

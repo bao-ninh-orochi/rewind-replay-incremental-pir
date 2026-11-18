@@ -13,14 +13,16 @@ Status: implemented.
 src/
   error.rs   IipirError (Display + Error, From<UipirError>, From<LweError>)
   op.rs      IncOp { Insert{value}, InsertAt{slot,value}, Update{slot,value}, Delete{slot} }
-  server.rs  ResizeMode, StreamItem<S> (Resize/Grow/Batch), MutationOutcome<S>,
+  server.rs  ResizeMode, StreamItem<S> (Resize/Grow/Batch), LayoutEvent<S>
+             (Resize/Grow: the non-batch items), MutationOutcome<S>,
              IncServer<S> (inner: rrpir_uipir::Server<S>, free: BTreeSet<u32>,
              mode, budget) -- setup, apply (dry run + resize + translate +
              apply), answer, capacity/live/version/params, rebuild/append_rows
              (private), least_doubling, check_budget (free functions)
   client.rs  IncClient<S> (inner: rrpir_uipir::Client<S>) -- new, apply
-             (StreamItem), query, finish (decodes bottom), inner/inner_mut;
-             impl IndexReader (Record = Option<Vec<u32>>)
+             (StreamItem), apply_layout (LayoutEvent), query, finish (decodes
+             bottom), inner/inner_mut; impl IndexReader (Record =
+             Option<Vec<u32>>) and IndexClient
   lib.rs     crate docs (= README.md via include_str!) + re-exports;
              is_all_zero/decode_bottom (pub(crate), shared by server+client)
 ```
@@ -32,7 +34,10 @@ src/
   anything `pub(crate)` from `rrpir_uipir`, and never reach past `IncServer`'s
   `inner: Server<S>`/`IncClient`'s `inner: Client<S>` from outside this crate
   (both are private fields; `inner()`/`inner_mut()` are the only doors, and
-  they hand back `rrpir_uipir` types, not internals).
+  they hand back `rrpir_uipir` types, not internals). `inner_mut()` is for
+  direct drivers only: `rrpir-timetravel` takes ownership of the client and
+  reaches it through `IndexClient` (which `IncClient` implements, with
+  `LayoutEvent<S>` for resize/growth), never through `&mut`.
 - **No stored capacity or record width.** `IncServer::capacity()` always
   reads `inner.params().layout().num_records()`, `record_cells()` always reads
   `inner.params().layout().record_cells()`. Both resize modes can change the

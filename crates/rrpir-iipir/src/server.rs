@@ -103,6 +103,46 @@ pub enum StreamItem<S> {
     Batch(Transcript),
 }
 
+/// The non-batch [`StreamItem`]s: the events that change a client's layout
+/// (and, for a resize, its hint and pin) but never its version. This is
+/// what [`rrpir_uipir::IndexClient::LayoutEvent`] is for an
+/// [`crate::IncClient`], so a wrapper that must keep its own state in step
+/// with the client's version (`rrpir-timetravel`) can accept layout events
+/// without being able to accept a version-advancing batch by mistake.
+#[derive(Clone, Debug)]
+pub enum LayoutEvent<S> {
+    /// As [`StreamItem::Resize`].
+    Resize {
+        /// The version the new deployment describes (the client's current
+        /// version; anything else is rejected).
+        version: u32,
+        /// The freshly built deployment to move to.
+        public: SetupPublic<S>,
+    },
+    /// As [`StreamItem::Grow`].
+    Grow(GrowthEvent),
+}
+
+impl<S> StreamItem<S> {
+    /// Split a stream item into the layout events (`Ok`) and the batch
+    /// transcript (`Err`, handed back untouched), so a caller can route
+    /// each kind to the method that handles it:
+    ///
+    /// ```ignore
+    /// match item.into_layout_event() {
+    ///     Ok(event) => tt.apply_layout_event(&event)?,
+    ///     Err(transcript) => tt.apply_transcript(&transcript)?,
+    /// }
+    /// ```
+    pub fn into_layout_event(self) -> Result<LayoutEvent<S>, Transcript> {
+        match self {
+            Self::Resize { version, public } => Ok(LayoutEvent::Resize { version, public }),
+            Self::Grow(event) => Ok(LayoutEvent::Grow(event)),
+            Self::Batch(trans) => Err(trans),
+        }
+    }
+}
+
 /// What one [`IncServer::apply`] call produced.
 #[derive(Clone, Debug)]
 pub struct MutationOutcome<S> {

@@ -71,7 +71,11 @@
 
 use crate::error::TtError;
 use crate::index::ArchiveIndex;
-use rrpir_uipir::{IndexReader, ServerAnswer, Transcript, TranscriptBounds, UipirError};
+use rand::CryptoRng;
+use rrpir_lwe::Hint;
+use rrpir_uipir::{
+    IndexClient, IndexReader, ServerAnswer, Transcript, TranscriptBounds, UipirError,
+};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
@@ -162,9 +166,9 @@ impl<C: IndexReader> TimeTravelClient<C> {
     /// # Errors
     ///
     /// [`TtError::Desynchronized`] if `index.latest() != inner.version()`
-    /// — checked first, before either side is touched; only reachable by
-    /// advancing `inner` directly through [`TimeTravelClient::inner_mut`].
-    /// Otherwise any
+    /// — checked first, before either side is touched; only reachable
+    /// through an [`IndexClient`] that breaks its contract (see
+    /// [`TtError::Desynchronized`]). Otherwise any
     /// [`ArchiveIndex::prepare`] error
     /// ([`TtError::RunningSumOutOfRange`], [`TtError::VersionMismatch`],
     /// a malformed transcript), or any error `inner`'s own
@@ -199,29 +203,11 @@ impl<C: IndexReader> TimeTravelClient<C> {
         &self.inner
     }
 
-    /// The wrapped index-PIR client, mutably. Safe to use for anything
-    /// that does not advance `inner`'s tracked version on its own:
-    /// drawing/finishing queries, pin moves
-    /// (`move_pin_by_patch`/`move_pin_by_download`), and — for an
-    /// incremental client — resize or row-growth events, none of which
-    /// change `version()`.
-    ///
-    /// **Never call `inner`'s own `apply_transcript` through this
-    /// method.** Every transcript must go through
-    /// [`TimeTravelClient::apply_transcript`] instead, which advances
-    /// `inner` and the archive index together; advancing `inner` alone
-    /// desynchronizes them, and the *next* call to
-    /// [`TimeTravelClient::apply_transcript`] will report
-    /// [`TtError::Desynchronized`] rather than silently miscounting
-    /// versions (or, before that check existed, panicking).
-    pub fn inner_mut(&mut self) -> &mut C {
-        &mut self.inner
-    }
-
     /// The versions this client can currently answer an as-of query for:
-    /// the archive index's floor through `inner`'s current version.
+    /// the archive index's floor through its latest ingested version (which
+    /// equals `inner`'s version; see the lockstep invariant).
     pub fn reach(&self) -> RangeInclusive<u32> {
-        self.index.base()..=self.inner.version()
+        self.index.base()..=self.index.latest()
     }
 
     /// `D_cur[i]` for the record `p`/`a` were queried and answered for —
@@ -254,6 +240,7 @@ impl<C: IndexReader> TimeTravelClient<C> {
         a: &ServerAnswer,
         t: u32,
     ) -> Result<C::Record, TtError> {
+        self.check_in_step()?;
         let (record, v) = self.inner.read_at_pin(p, a)?;
         let out = self.value_at(record, t, &v)?;
         Ok(self.inner.decode(out))
@@ -276,6 +263,7 @@ impl<C: IndexReader> TimeTravelClient<C> {
     /// exactly one record wide -- checked here because, unlike
     /// `finish_as_of`, this method takes `v_pin` from the caller.
     pub fn replay_to(&self, record: u32, v_pin: &[u32], t: u32) -> Result<C::Record, TtError> {
+        self.check_in_step()?;
         let num_records = self.inner.num_records();
         if record >= num_records {
             return Err(TtError::Uipir(UipirError::RecordIndexOutOfRange {
@@ -331,6 +319,7 @@ impl<C: IndexReader> TimeTravelClient<C> {
         p: &C::Pending,
         a: &ServerAnswer,
     ) -> Result<Vec<(u32, C::Record)>, TtError> {
+        self.check_in_step()?;
         let (record, v) = self.inner.read_at_pin(p, a)?;
         let floor = self.index.base();
         let mut versions: Vec<u32> = self
@@ -375,6 +364,73 @@ impl<C: IndexReader> TimeTravelClient<C> {
     }
 }
 
+impl<C: IndexClient> TimeTravelClient<C> {
+    /// `Query(index)` on the wrapped client (Fig. 5 steps 1-3): draw a
+    /// query for record `index`. Nothing about it depends on a target
+    /// version, which is only named at the finishing step.
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexClient::query`], wrapped in [`TtError::Uipir`].
+    pub fn query<R: CryptoRng + ?Sized>(
+        &mut self,
+        index: u32,
+        rng: &mut R,
+    ) -> Result<C::Pending, TtError> {
+        Ok(self.inner.query(index, rng)?)
+    }
+
+    /// Queue `count` precomputed query slots on the wrapped client (see
+    /// [`IndexClient::prepare`]).
+    pub fn prepare<R: CryptoRng + ?Sized>(&mut self, count: usize, rng: &mut R) {
+        self.inner.prepare(count, rng);
+    }
+
+    /// Move the wrapped client's pin to its current version by patching
+    /// the hint locally; returns the multiply-adds spent. Safe at any
+    /// time: the archive index names records, not the pin, and as-of reads
+    /// combine the client's live `F` with one archive lookup, so a moved
+    /// pin changes nothing about their results (module docs; tests
+    /// `pin_moves.rs`).
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexClient::move_pin_by_patch`], wrapped in [`TtError::Uipir`].
+    pub fn move_pin_by_patch(&mut self) -> Result<usize, TtError> {
+        let spent = self.inner.move_pin_by_patch()?;
+        self.check_in_step()?;
+        Ok(spent)
+    }
+
+    /// Move the wrapped client's pin to `version` by adopting a downloaded
+    /// hint. Same safety as [`TimeTravelClient::move_pin_by_patch`].
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexClient::move_pin_by_download`], wrapped in
+    /// [`TtError::Uipir`].
+    pub fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), TtError> {
+        self.inner.move_pin_by_download(hint, version)?;
+        self.check_in_step()
+    }
+
+    /// Fold in a layout event (an `rrpir-iipir` resize or growth; a row
+    /// growth for a plain UIPIR). Never advances the version, so the
+    /// archive index needs no update: it names records, not matrix
+    /// positions, and a resize changes no record's value (paper §6.3, the
+    /// "moved pin" case). Version-advancing batches go through
+    /// [`TimeTravelClient::apply_transcript`] instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexClient::apply_layout_event`], wrapped in
+    /// [`TtError::Uipir`].
+    pub fn apply_layout_event(&mut self, event: &C::LayoutEvent) -> Result<(), TtError> {
+        self.inner.apply_layout_event(event)?;
+        self.check_in_step()
+    }
+}
+
 /// `f − suffix`, merged over each side's sparse `(cell, value)` entries,
 /// dropping cells that net to zero. `f` (`inner`'s live `F[record]`) and
 /// `suffix` ([`ArchiveIndex::suffix`]'s output) are each already checked
@@ -407,6 +463,7 @@ fn combine(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
     use rrpir_lwe::{Database, Frodo, Layout, LweConfig, setup};
     use rrpir_uipir::{Client, Server, Update};
 
@@ -443,44 +500,119 @@ mod tests {
         assert_eq!(tt.inner().version(), 1);
     }
 
-    /// C1: `inner_mut()` is public, so a caller can advance `inner`
-    /// directly instead of through `TimeTravelClient::apply_transcript`,
-    /// desynchronizing `index.latest()` from `inner.version()`. The next
-    /// `apply_transcript` call must report this as a typed error, not
-    /// panic in the `.expect()` that assumes the two stay in lockstep.
-    #[test]
-    fn direct_inner_apply_is_reported_not_panicking() {
-        let (mut server, public) = deploy();
-        let client = Client::<Frodo>::new(&public, 0);
-        let mut tt = TimeTravelClient::new(client);
+    /// An [`IndexClient`] that breaks the trait's contract: its pin move
+    /// also advances the wrapped client's version by one transcript. This is
+    /// the hazard the removed `inner_mut()` used to expose to every caller;
+    /// `TimeTravelClient` must now report it (typed, never a wrong read)
+    /// even from a third-party implementor.
+    struct Rogue {
+        client: Client<Frodo>,
+        smuggled: Transcript,
+    }
 
-        let trans1 = server
+    impl IndexReader for Rogue {
+        type Record = Vec<u32>;
+        type Pending = rrpir_uipir::Pending;
+        fn version(&self) -> u32 {
+            self.client.version()
+        }
+        fn pin(&self) -> u32 {
+            self.client.pin()
+        }
+        fn staleness(&self) -> &rrpir_uipir::Staleness {
+            self.client.staleness()
+        }
+        fn plaintext_bits(&self) -> u32 {
+            IndexReader::plaintext_bits(&self.client)
+        }
+        fn record_cells(&self) -> u32 {
+            IndexReader::record_cells(&self.client)
+        }
+        fn num_records(&self) -> u32 {
+            IndexReader::num_records(&self.client)
+        }
+        fn apply_transcript(&mut self, t: &Transcript) -> Result<(), UipirError> {
+            self.client.apply_transcript(t)
+        }
+        fn read_at_pin(
+            &self,
+            p: &Self::Pending,
+            a: &ServerAnswer,
+        ) -> Result<(u32, Vec<u32>), UipirError> {
+            IndexReader::read_at_pin(&self.client, p, a)
+        }
+        fn decode(&self, raw: Vec<u32>) -> Vec<u32> {
+            raw
+        }
+    }
+
+    impl IndexClient for Rogue {
+        type LayoutEvent = rrpir_uipir::GrowthEvent;
+        fn query<R: CryptoRng + ?Sized>(
+            &mut self,
+            index: u32,
+            rng: &mut R,
+        ) -> Result<Self::Pending, UipirError> {
+            self.client.query(index, rng)
+        }
+        fn prepare<R: CryptoRng + ?Sized>(&mut self, count: usize, rng: &mut R) {
+            self.client.prepare(count, rng);
+        }
+        fn move_pin_by_patch(&mut self) -> Result<usize, UipirError> {
+            // The contract violation: advance the version as a side effect.
+            self.client.apply_transcript(&self.smuggled)?;
+            self.client.move_pin_by_patch()
+        }
+        fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
+            self.client.move_pin_by_download(hint, version)
+        }
+        fn apply_layout_event(&mut self, e: &Self::LayoutEvent) -> Result<(), UipirError> {
+            self.client.grow_rows(e)
+        }
+    }
+
+    /// C1 5(c): if the wrapped client's version ever moves without the
+    /// archive index (which the public API of `TimeTravelClient` no longer
+    /// allows, but a misbehaving `IndexClient` could still cause), every
+    /// read and the next transcript return `Desynchronized` -- reads used to
+    /// return silently wrong values, e.g. `finish_as_of(1)` -> `[50, 51]`
+    /// instead of `[90, 91]` in the audit's reproduction.
+    #[test]
+    fn a_version_advance_behind_the_index_is_reported_by_every_method() {
+        let (mut server, public) = deploy();
+        let t1 = server
             .apply_batch(&[Update {
                 index: 0,
                 value: vec![1, 1],
             }])
             .unwrap();
-        // Bypass TimeTravelClient::apply_transcript entirely: the index
-        // never learns about trans1, but inner does.
-        tt.inner_mut().apply_transcript(&trans1).unwrap();
-        assert_eq!(tt.inner().version(), 1);
-
-        let trans2 = server
+        let t2 = server
             .apply_batch(&[Update {
                 index: 1,
                 value: vec![2, 2],
             }])
             .unwrap();
-        assert_eq!(
-            tt.apply_transcript(&trans2),
-            Err(TtError::Desynchronized {
-                index_latest: 0,
-                inner_version: 1
-            }),
-            "must report the desync as a typed error instead of panicking \
-             in the index.ingest().expect(...)"
-        );
-        // The rejection must not have mutated anything further.
+        let mut tt = TimeTravelClient::new(Rogue {
+            client: Client::<Frodo>::new(&public, 0),
+            smuggled: t1.clone(),
+        });
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed([8u8; 32]);
+        let pending = tt.query(0, &mut rng).unwrap();
+        let answer = server.answer(pending.query()).unwrap();
+
+        let desync = TtError::Desynchronized {
+            index_latest: 0,
+            inner_version: 1,
+        };
+        // The rogue pin move itself is caught as soon as it returns.
+        assert_eq!(tt.move_pin_by_patch(), Err(desync));
+        assert_eq!(tt.reach(), 0..=0, "reach reports only what the index holds");
+        assert_eq!(tt.finish_as_of(&pending, &answer, 0).unwrap_err(), desync);
+        assert_eq!(tt.finish_current(&pending, &answer).unwrap_err(), desync);
+        assert_eq!(tt.history(&pending, &answer).unwrap_err(), desync);
+        assert_eq!(tt.replay_to(0, &[1, 2], 0).unwrap_err(), desync);
+        assert_eq!(tt.apply_transcript(&t2), Err(desync));
+        // Nothing the rejections did changed the inner version either.
         assert_eq!(tt.inner().version(), 1);
     }
 

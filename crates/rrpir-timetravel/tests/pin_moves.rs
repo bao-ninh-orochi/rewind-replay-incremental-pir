@@ -48,9 +48,9 @@ fn moved_pin_reads_backward() {
         if by_download {
             let (hint, version) = server.current_hint().unwrap();
             let hint = hint.clone();
-            tt.inner_mut().move_pin_by_download(hint, version).unwrap();
+            tt.move_pin_by_download(hint, version).unwrap();
         } else {
-            tt.inner_mut().move_pin_by_patch().unwrap();
+            tt.move_pin_by_patch().unwrap();
         }
         assert_eq!(
             tt.inner().pin(),
@@ -69,7 +69,7 @@ fn moved_pin_reads_backward() {
         tt.apply_transcript(&trans).unwrap();
 
         let mut rng = ChaCha20Rng::from_seed([42u8; 32]);
-        let pending = tt.inner_mut().query(1, &mut rng).unwrap();
+        let pending = tt.query(1, &mut rng).unwrap();
         let ans = server.answer(pending.query()).unwrap();
 
         // Every retained version, including several strictly before the

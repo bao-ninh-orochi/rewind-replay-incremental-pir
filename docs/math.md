@@ -196,7 +196,9 @@ identical game. Incrementality: translating a batch of `τ` operations costs
 
 **Enforced by**: the reduction reaches `rrpir-uipir` only through its public
 API — `IncServer`/`IncClient` hold a *private* `inner: Server<S>`/`Client<S>`
-and expose it only via `inner()`/`inner_mut()`, never reimplementing or
+and expose it only via `inner()`/`inner_mut()` (the latter for
+direct drivers only; `TimeTravelClient` never exposes a mutable inner),
+never reimplementing or
 reaching past it — so "uses only the interface of a UIPIR" holds
 structurally, not by convention (`crates/rrpir-iipir/CLAUDE.md`). Translation
 is `IncServer::apply`'s dry run building one `rrpir_uipir::Update` per op

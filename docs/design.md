@@ -235,7 +235,7 @@ with resizing in one way worth stating precisely: `IncClient::apply` on a
 `StreamItem::Resize`/`Grow` changes the inner client's layout (and, for a
 resize, its hint and pin) but never advances its tracked `version()` —
 only the batch's own `StreamItem::Batch` does that — so a caller folds a
-`Resize`/`Grow` in via `inner_mut()` directly and reserves
+`Resize`/`Grow` in via `apply_layout_event` and reserves
 `TimeTravelClient::apply_transcript` for the `Batch` item alone. This is
 exactly the "resize is a scheduled pin move" fact from the section above
 (§6.3): the archive index needs no code aware that a resize happened,
@@ -336,8 +336,9 @@ one item at a time, in order, never skipping one:
 
 `rrpir-timetravel` adds no stream item of its own: `TimeTravelClient::apply_transcript`
 takes the same `Transcript` as `rrpir-uipir`, and an IIPIR `StreamItem::Resize`/`Grow`
-is folded through `inner_mut()` directly rather than through the
-time-travel client, because neither ever advances the inner client's
+is folded through `TimeTravelClient::apply_layout_event` (an
+`rrpir_iipir::LayoutEvent`, from `StreamItem::into_layout_event`) rather
+than through `apply_transcript`, because neither ever advances the inner client's
 tracked `version()` (only `StreamItem::Batch` does) — routing them through
 `apply_transcript` would trip its version-desync check instead of applying
 cleanly (`docs/time-travel.md`'s "Over the IIPIR" section).

@@ -78,7 +78,7 @@ far a deployment can grow, not a bug (`docs/math.md`).
 | `error` | [`IipirError`](crate::IipirError) |
 | `op` | [`IncOp`](crate::IncOp) — the IIPIR mutation space |
 | `server` | [`IncServer`](crate::IncServer), [`ResizeMode`](crate::ResizeMode), [`StreamItem`](crate::StreamItem), [`MutationOutcome`](crate::MutationOutcome) |
-| `client` | [`IncClient`](crate::IncClient) (also implements `rrpir_uipir::IndexReader`, `Record = Option<Vec<u32>>`) |
+| `client` | [`IncClient`](crate::IncClient) (also implements `rrpir_uipir::IndexReader`, `Record = Option<Vec<u32>>`, and `IndexClient` with `LayoutEvent` for resize/growth) |
 
 ## Status
 

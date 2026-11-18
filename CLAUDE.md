@@ -23,7 +23,7 @@ crates/
   rrpir-uipir       §3.2,§4 transcripts + codec, DBMutation, Staleness F (over
                            Z), StalenessUpdate, Rewind, Replay, Server,
                            Client, pin moves, pin policies (§8.2), row growth
-                           hooks (Remark 5.3), trait `IndexReader` (used by §6).
+                           hooks (Remark 5.3), traits `IndexReader`/`IndexClient` (used by §6).
   rrpir-iipir       §5     incremental: slots, ⊥, valid batches (in order),
                            smallest-free allocation, resize by doubling
                            (Proposition 5.2), growth without a new hint.
@@ -103,8 +103,9 @@ rrpir-iipir/src/
              apply), answer, capacity/live/version/params, rebuild/append_rows
              (private), least_doubling, check_budget (free functions)
   client.rs  IncClient<S> (inner: rrpir_uipir::Client<S>) -- new, apply
-             (StreamItem), query, finish (decodes bottom), inner/inner_mut;
-             impl IndexReader (Record = Option<Vec<u32>>)
+             (StreamItem), apply_layout (LayoutEvent), query, finish (decodes
+             bottom), inner/inner_mut; impl IndexReader (Record =
+             Option<Vec<u32>>) and IndexClient
   lib.rs     crate docs (= README.md via include_str!) + re-exports;
              is_all_zero/decode_bottom (pub(crate), shared by server+client)
 
@@ -117,7 +118,10 @@ rrpir-timetravel/src/
              (StalenessUpdate's archive-side twin), suffix (Eq. (4)),
              change_versions, prune_before, points/memory_bytes
   client.rs  TimeTravelClient<C: IndexReader> -- new, join, apply_transcript,
-             finish_current, finish_as_of, history, prune_before, reach
+             finish_current, finish_as_of, history, prune_before, reach;
+             for C: IndexClient also query, prepare, move_pin_by_*,
+             apply_layout_event (no inner_mut: the version must only move
+             through apply_transcript)
   lib.rs     crate docs (= README.md via include_str!) + re-exports
 
 rrpir-keyword/src/

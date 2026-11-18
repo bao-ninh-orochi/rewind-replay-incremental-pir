@@ -123,18 +123,19 @@ impl Oracle {
 
 /// Fold every `StreamItem` one `IncServer::apply` call produced into `tt`,
 /// in order: a resize or growth never advances the tracked version (only
-/// the batch does), so it goes through `inner_mut()` directly; the batch
-/// is the one item that does, so it goes through
-/// `TimeTravelClient::apply_transcript`, which keeps the archive index in
-/// lockstep with it (`rrpir_timetravel::client`'s module docs).
+/// the batch does), so it goes through
+/// `TimeTravelClient::apply_layout_event`; the batch is the one item that
+/// does, so it goes through `TimeTravelClient::apply_transcript`, which
+/// keeps the archive index in lockstep with it
+/// (`rrpir_timetravel::client`'s module docs).
 fn apply_outcome<S: LweScheme>(
     tt: &mut TimeTravelClient<IncClient<S>>,
     outcome: &MutationOutcome<S>,
 ) {
     for item in &outcome.items {
-        match item {
-            StreamItem::Batch(trans) => tt.apply_transcript(trans).unwrap(),
-            other => tt.inner_mut().apply(other).unwrap(),
+        match item.clone().into_layout_event() {
+            Ok(event) => tt.apply_layout_event(&event).unwrap(),
+            Err(trans) => tt.apply_transcript(&trans).unwrap(),
         }
     }
 }
@@ -241,7 +242,7 @@ fn check_all_slots_and_versions<S: LweScheme>(
     let cur = tt.inner().version();
     let mut cov = Coverage::default();
     for slot in 0..num_slots {
-        let pending = tt.inner_mut().query(slot, rng).unwrap();
+        let pending = tt.query(slot, rng).unwrap();
         let ans = server.answer(pending.query()).unwrap();
         let at_cur = oracle.at(cur, slot);
         for t in *tt.reach().start()..=*tt.reach().end() {
@@ -537,7 +538,7 @@ fn theorem_6_1_over_iipir_every_version_deployed_n() {
 // ---- resize / growth inside the window -----------------------------------
 
 /// A batch that forces a `Rebuild` resize mid-window (Proposition 5.2): the
-/// client applies the resulting `Resize` via `inner_mut()`, then continues;
+/// client applies the resulting `Resize` via `apply_layout_event`, then continues;
 /// as-of queries for versions before, at, and after the resize all match
 /// the reference, and the pin becomes the resize's version (paper §6.3: "a
 /// resize is such a scheduled move for every client").
@@ -734,7 +735,7 @@ fn deleted_value_readable_before_its_deletion_over_iipir() {
     let outcome = server.apply(&batch, &mut rng).unwrap();
     apply_outcome(&mut tt, &outcome);
 
-    let pending = tt.inner_mut().query(0, &mut rng).unwrap();
+    let pending = tt.query(0, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     assert_eq!(
@@ -789,7 +790,7 @@ fn bottom_before_insert_value_after() {
     assert_eq!(outcome1.assigned, vec![1], "smallest free slot is 1");
     apply_outcome(&mut tt, &outcome1);
 
-    let pending = tt.inner_mut().query(1, &mut rng).unwrap();
+    let pending = tt.query(1, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
 
     for t in [0u32, still_bottom_version] {
@@ -850,7 +851,7 @@ fn history_over_iipir_includes_bottom_intervals() {
         apply_outcome(&mut tt, &outcome);
     }
 
-    let pending = tt.inner_mut().query(target, &mut rng).unwrap();
+    let pending = tt.query(target, &mut rng).unwrap();
     let ans = server.answer(pending.query()).unwrap();
     let history = tt.history(&pending, &ans).unwrap();
 

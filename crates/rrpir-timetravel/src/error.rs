@@ -85,15 +85,15 @@ pub enum TtError {
         /// The inner client's current version, which the archive must reach.
         target: u32,
     },
-    /// [`crate::TimeTravelClient::apply_transcript`]: the archive index's
-    /// `latest()` no longer equals the inner client's `version()`. This
-    /// crate maintains that invariant itself and only this method can
-    /// restore it, so the only way to reach this error is to have
-    /// advanced the inner client directly through
-    /// [`crate::TimeTravelClient::inner_mut`] — e.g. calling its own
-    /// `apply_transcript` instead of going through this one. A typed
-    /// error instead of the panic that assuming the invariant still held
-    /// would otherwise risk.
+    /// The archive index's `latest()` no longer equals the inner client's
+    /// `version()`. [`crate::TimeTravelClient`] maintains that invariant
+    /// itself and exposes no mutable access to the inner client, so
+    /// reaching this error requires an [`rrpir_uipir::IndexClient`]
+    /// implementation that breaks its contract (changes its version from a
+    /// pin move, a query or a layout event). Returned by every method that
+    /// relies on the invariant (`apply_transcript`, `finish_*`, `history`,
+    /// `replay_to`, the pin and layout operations): a typed error instead
+    /// of a silently wrong as-of value or a panic.
     Desynchronized {
         /// The archive index's `latest()` at the time of the call.
         index_latest: u32,

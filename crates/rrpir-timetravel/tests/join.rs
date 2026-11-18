@@ -78,7 +78,7 @@ fn join_with_archive() {
 
     let mut rng = ChaCha20Rng::from_seed([62u8; 32]);
     for record in 0..NUM_RECORDS {
-        let pending = tt.inner_mut().query(record, &mut rng).unwrap();
+        let pending = tt.query(record, &mut rng).unwrap();
         let ans = server.answer(pending.query()).unwrap();
         for t in base..=oracle.version() {
             let got = tt.finish_as_of(&pending, &ans, t).unwrap();

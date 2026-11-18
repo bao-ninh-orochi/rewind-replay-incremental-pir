@@ -338,7 +338,7 @@ fn run<S: LweScheme>(
         for t in &transcripts[..half] {
             tt_b.apply_transcript(t)?;
         }
-        tt_b.inner_mut().move_pin_by_patch()?; // untimed: a scheduled pin move, not part of the as-of cost.
+        tt_b.move_pin_by_patch()?; // untimed: a scheduled pin move, not part of the as-of cost.
         for t in &transcripts[half..] {
             tt_b.apply_transcript(t)?;
         }
@@ -348,7 +348,7 @@ fn run<S: LweScheme>(
         // phases (module docs): Query/Answer depend on neither the pin
         // nor the target version.
         let mut rng_query = seeded_rng(common.seed ^ u64::from(window) ^ 0xC0C0_C0C0_C0C0_C0C0);
-        let p = tt_a.inner_mut().query(index, &mut rng_query)?;
+        let p = tt_a.query(index, &mut rng_query)?;
         let a = server.answer(p.query())?;
 
         // Archive instrumentation: a second, bench-owned index/archive fed

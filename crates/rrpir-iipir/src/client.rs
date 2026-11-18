@@ -40,11 +40,12 @@
 //!   `rrpir-timetravel`.
 
 use crate::error::IipirError;
-use crate::server::StreamItem;
+use crate::server::{LayoutEvent, StreamItem};
 use rand::CryptoRng;
-use rrpir_lwe::LweScheme;
+use rrpir_lwe::{Hint, LweScheme};
 use rrpir_uipir::{
-    Client, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness, Transcript, UipirError,
+    Client, IndexClient, IndexReader, Pending, ServerAnswer, SetupPublic, Staleness, Transcript,
+    UipirError,
 };
 
 /// The client side of an IIPIR deployment: a `rrpir-uipir` [`Client`] plus
@@ -80,19 +81,7 @@ impl<S: LweScheme> IncClient<S> {
     /// [`UipirError`] from the delegated call.
     pub fn apply(&mut self, item: &StreamItem<S>) -> Result<(), IipirError> {
         match item {
-            StreamItem::Resize { version, public } => {
-                if *version != self.inner.version() {
-                    return Err(IipirError::VersionMismatch {
-                        expected: self.inner.version(),
-                        got: *version,
-                    });
-                }
-                // In place, not `Client::new`: the inner client's hint epoch
-                // must keep counting so a query issued before the resize
-                // is rejected when finished after it.
-                self.inner.replace(public, *version);
-                Ok(())
-            }
+            StreamItem::Resize { version, public } => self.resize(*version, public),
             StreamItem::Grow(event) => {
                 self.inner.grow_rows(event)?;
                 Ok(())
@@ -102,6 +91,38 @@ impl<S: LweScheme> IncClient<S> {
                 Ok(())
             }
         }
+    }
+
+    /// Fold in one [`LayoutEvent`] -- the non-batch [`StreamItem`]s, which
+    /// never change the client's version. This is the method behind
+    /// [`IndexClient::apply_layout_event`] and
+    /// `rrpir_timetravel::TimeTravelClient::apply_layout_event`.
+    ///
+    /// # Errors
+    ///
+    /// As [`IncClient::apply`] for the corresponding stream item.
+    pub fn apply_layout(&mut self, event: &LayoutEvent<S>) -> Result<(), IipirError> {
+        match event {
+            LayoutEvent::Resize { version, public } => self.resize(*version, public),
+            LayoutEvent::Grow(event) => {
+                self.inner.grow_rows(event)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn resize(&mut self, version: u32, public: &SetupPublic<S>) -> Result<(), IipirError> {
+        if version != self.inner.version() {
+            return Err(IipirError::VersionMismatch {
+                expected: self.inner.version(),
+                got: version,
+            });
+        }
+        // In place, not `Client::new`: the inner client's hint epoch must
+        // keep counting so a query issued before the resize is rejected
+        // when finished after it.
+        self.inner.replace(public, version);
+        Ok(())
     }
 
     /// `Query(slot)` — delegates to the inner UIPIR.
@@ -128,14 +149,60 @@ impl<S: LweScheme> IncClient<S> {
         Ok(crate::decode_bottom(v))
     }
 
-    /// The underlying UIPIR client.
+    /// The underlying UIPIR client, read-only.
     pub fn inner(&self) -> &Client<S> {
         &self.inner
     }
 
     /// Mutable access to the underlying UIPIR client.
+    ///
+    /// Kept for callers that drive an `IncClient` directly (benches,
+    /// tests). **Never hand an `IncClient` you reach through this to a
+    /// wrapper that tracks its version** (`rrpir-timetravel`'s
+    /// `TimeTravelClient` takes ownership of the client and exposes the
+    /// safe operations itself, so it never needs this).
     pub fn inner_mut(&mut self) -> &mut Client<S> {
         &mut self.inner
+    }
+}
+
+impl<S: LweScheme> IndexClient for IncClient<S> {
+    type LayoutEvent = LayoutEvent<S>;
+
+    fn query<R: CryptoRng + ?Sized>(
+        &mut self,
+        index: u32,
+        rng: &mut R,
+    ) -> Result<Self::Pending, UipirError> {
+        self.inner.query(index, rng)
+    }
+
+    fn prepare<R: CryptoRng + ?Sized>(&mut self, count: usize, rng: &mut R) {
+        self.inner.prepare(count, rng);
+    }
+
+    fn move_pin_by_patch(&mut self) -> Result<usize, UipirError> {
+        self.inner.move_pin_by_patch()
+    }
+
+    fn move_pin_by_download(&mut self, hint: Hint, version: u32) -> Result<(), UipirError> {
+        self.inner.move_pin_by_download(hint, version)
+    }
+
+    fn apply_layout_event(&mut self, event: &Self::LayoutEvent) -> Result<(), UipirError> {
+        match event {
+            LayoutEvent::Resize { version, public } => {
+                if *version != self.inner.version() {
+                    return Err(UipirError::VersionMismatch {
+                        expected: self.inner.version(),
+                        got: *version,
+                    });
+                }
+                self.inner.replace(public, *version);
+                Ok(())
+            }
+            LayoutEvent::Grow(event) => self.inner.grow_rows(event),
+        }
     }
 }
 
