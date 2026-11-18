@@ -62,7 +62,7 @@ struct Cli {
 const HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup",
+    "git_commit", "machine", "build", "reps", "warmup",
     "setup_s",
     "hint_bytes", "query_bytes", "answer_bytes", "params_bytes",
     "query_median_ns", "query_mean_ns", "query_min_ns", "query_max_ns", "query_stddev_ns",
@@ -280,6 +280,7 @@ fn run<S: LweScheme>(
         common.seed.to_string(),
         meta.git_commit.clone(),
         meta.machine.clone(),
+        meta.build.clone(),
         reps.to_string(),
         warmup.to_string(),
         setup_s.to_string(),

@@ -700,7 +700,7 @@ fn run_strategy<S: LweScheme>(
 const HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup", "num_batches", "tau", "k_cells",
+    "git_commit", "machine", "build", "reps", "warmup", "num_batches", "tau", "k_cells",
     "workload", "hot_cells", "evict_bytes",
     "strategy", "theta", "q",
     "query_median_ns", "query_mean_ns", "query_min_ns", "query_max_ns", "query_stddev_ns",
@@ -911,6 +911,7 @@ fn run<S: LweScheme>(
                     common.seed.to_string(),
                     meta.git_commit.clone(),
                     meta.machine.clone(),
+                    meta.build.clone(),
                     reps.to_string(),
                     warmup.to_string(),
                     shape.num_batches.to_string(),

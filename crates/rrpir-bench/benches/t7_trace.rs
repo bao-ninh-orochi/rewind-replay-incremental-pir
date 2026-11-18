@@ -102,7 +102,7 @@ struct Cli {
 const OPS_PREFIX: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine",
+    "git_commit", "machine", "build",
     "trace", "model", "trace_blocks", "trace_events", "accounts_total",
     "accounts_seen", "days", "q_per_day", "queries_total", "k_cells",
     "opt_dp_ran",
@@ -312,6 +312,7 @@ fn run_ops(
                 cli.common.seed.to_string(),
                 meta.git_commit.clone(),
                 meta.machine.clone(),
+                meta.build.clone(),
                 trace_name.to_string(),
                 format!("account=record;k={k}"),
                 trace.n_blocks().to_string(),

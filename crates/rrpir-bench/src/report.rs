@@ -420,6 +420,7 @@ fn section_n0(source: &dyn CsvSource) -> Section {
 const T1_BASE_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("setup_s", "Setup (s)"),
     ("hint_bytes", "hint (B)"),
     ("query_bytes", "query (B)"),
@@ -446,6 +447,7 @@ const T1_PHASE_A_COLUMNS: &[(&str, &str)] = &[
 const T1_PHASE_B_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("spread", "spread"),
     ("c", "c"),
     (
@@ -538,6 +540,7 @@ fn section_t1(source: &dyn CsvSource) -> Section {
 const T2_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("spread", "spread"),
     ("c", "c"),
     ("patch_ns_per_cell", "patch (ns/cell)"),
@@ -574,7 +577,7 @@ fn opt_f64_to_field(v: Option<f64>) -> String {
 /// see the module docs for the exact formulas and the `Q*`/`maintain`
 /// caveat.
 fn derive_t2(staleness: &Table) -> Table {
-    let mut maintain: HashMap<(String, String, String), f64> = HashMap::new();
+    let mut maintain: HashMap<(String, String, String, String), f64> = HashMap::new();
     for row in staleness.rows() {
         if let (Some(update_kind), Some(v)) = (
             row.get_nonempty("update_kind"),
@@ -583,6 +586,7 @@ fn derive_t2(staleness: &Table) -> Table {
             let key = (
                 row.get("config").unwrap_or_default().to_string(),
                 row.get("backend").unwrap_or_default().to_string(),
+                row.get_nonempty("build").unwrap_or("baseline").to_string(),
                 update_kind.to_string(),
             );
             maintain.insert(key, v);
@@ -614,8 +618,14 @@ fn derive_t2(staleness: &Table) -> Table {
             _ => None,
         };
         let update_kind = maintain_update_kind_for_spread(spread);
+        let build = row.get_nonempty("build").unwrap_or("baseline").to_string();
         let maintain_v = maintain
-            .get(&(config.clone(), backend.clone(), update_kind.to_string()))
+            .get(&(
+                config.clone(),
+                backend.clone(),
+                build.clone(),
+                update_kind.to_string(),
+            ))
             .copied();
         let q_star = match (patch, maintain_v, restricted) {
             (Some(p), Some(m), Some(r)) if r != 0.0 && p > m => Some((p - m) / r),
@@ -630,6 +640,7 @@ fn derive_t2(staleness: &Table) -> Table {
         rows.push(vec![
             config,
             backend,
+            build,
             spread.to_string(),
             row.get("c").unwrap_or_default().to_string(),
             opt_f64_to_field(patch),
@@ -696,6 +707,194 @@ fn section_t2(source: &dyn CsvSource) -> Section {
     }
 }
 
+/// The builds `t1_lwe_ops`/`t1_staleness_ops` rows carry, in the order the
+/// side-by-side table shows them (`baseline`, `v3`, `v4`, then any other tag
+/// alphabetically). A CSV with no `build` column is one `baseline` build.
+fn builds_in(tables: &[&Table]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for t in tables {
+        for row in t.rows() {
+            let b = row.get_nonempty("build").unwrap_or("baseline").to_string();
+            if !found.contains(&b) {
+                found.push(b);
+            }
+        }
+    }
+    let rank = |b: &str| ["baseline", "v3", "v4"].iter().position(|x| *x == b);
+    found.sort_by(|a, b| match (rank(a), rank(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    });
+    found
+}
+
+/// Per-cell quantities of T1 phase B shown per build, `(csv column, label)`.
+const BUILD_STALENESS_METRICS: &[(&str, &str)] = &[
+    ("patch_ns_per_cell", "patch (ns/cell)"),
+    ("rewind_full_ns_per_cell", "Rewind, full (ns/cell)"),
+    (
+        "rewind_restricted_ns_per_cell",
+        "Rewind, restricted (ns/cell)",
+    ),
+    ("lazy_full_ns_per_cell", "lazy correction, full (ns/cell)"),
+];
+
+/// Base-scheme quantities of `t1_lwe_ops` shown per build.
+const BUILD_BASE_METRICS: &[(&str, &str)] = &[
+    ("answer_median_ns", "Answer (ns)"),
+    ("answer_gbps_logical", "Answer (GB/s, logical)"),
+    ("recover_median_ns", "Recover (ns)"),
+];
+
+/// Pivot `table` to one row per `key_cols` value (at its largest `c`, if a
+/// `c` column exists) with `metrics` once per build side by side. Returns
+/// the pivoted table and its `(column, label)` list.
+fn pivot_builds(
+    table: &Table,
+    key_cols: &[&str],
+    metrics: &[(&str, &str)],
+    builds: &[String],
+) -> (Table, Vec<(String, String)>) {
+    use std::collections::BTreeMap;
+    type Cell = BTreeMap<(String, String), String>; // (build, metric) -> value
+    let mut groups: BTreeMap<Vec<String>, (f64, Cell)> = BTreeMap::new();
+    for row in table.rows() {
+        if key_cols.contains(&"spread") && row.get_nonempty("spread").is_none() {
+            continue; // a Phase A row
+        }
+        let key: Vec<String> = key_cols
+            .iter()
+            .map(|c| {
+                row.get("*").map_or_else(String::new, |_| String::new())
+                    + row.get(c).unwrap_or_default()
+            })
+            .collect();
+        let c = row.get_f64("c").unwrap_or(0.0);
+        let build = row.get_nonempty("build").unwrap_or("baseline").to_string();
+        let entry = groups
+            .entry(key)
+            .or_insert((f64::NEG_INFINITY, BTreeMap::new()));
+        if c > entry.0 {
+            entry.0 = c;
+            entry.1.clear();
+        }
+        if c == entry.0 {
+            for (m, _) in metrics {
+                if let Some(v) = row.get_nonempty(m) {
+                    entry
+                        .1
+                        .insert((build.clone(), (*m).to_string()), v.to_string());
+                }
+            }
+        }
+    }
+    let mut cols: Vec<(String, String)> = key_cols
+        .iter()
+        .map(|c| ((*c).to_string(), (*c).to_string()))
+        .collect();
+    if table.rows().any(|r| r.get("c").is_some()) {
+        cols.push(("c".to_string(), "c".to_string()));
+    }
+    for (m, label) in metrics {
+        for b in builds {
+            cols.push((format!("{m}__{b}"), format!("{label} [{b}]")));
+        }
+    }
+    let header: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+    let has_c = header.iter().any(|h| h == "c");
+    let rows = groups
+        .into_iter()
+        .map(|(key, (c, cell))| {
+            let mut r = key;
+            if has_c {
+                r.push(c.to_string());
+            }
+            for (m, _) in metrics {
+                for b in builds {
+                    r.push(
+                        cell.get(&((*b).clone(), (*m).to_string()))
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            r
+        })
+        .collect();
+    (Table::new(header, rows), cols)
+}
+
+/// T1b: patch, Rewind, the lazy correction and Answer per build (`baseline`,
+/// `v3`, `v4`; `scripts/build-variants.sh`) side by side.
+fn section_builds(source: &dyn CsvSource) -> Section {
+    const TITLE: &str = "Build variants: patch, Rewind, lazy, Answer (SSE2 / AVX2 / AVX-512)";
+    let staleness = match load(source, "t1_staleness_ops") {
+        Ok(t) => t,
+        Err(e) => return parse_error("T1b", TITLE, "t1_staleness_ops", &e),
+    };
+    let base = match load(source, "t1_lwe_ops") {
+        Ok(t) => t,
+        Err(e) => return parse_error("T1b", TITLE, "t1_lwe_ops", &e),
+    };
+    if staleness.is_none() && base.is_none() {
+        return not_run(
+            "T1b",
+            TITLE,
+            "t1_staleness_ops",
+            "scripts/build-variants.sh",
+        );
+    }
+    let tables: Vec<&Table> = staleness.iter().chain(base.iter()).collect();
+    let builds = builds_in(&tables);
+    if builds.len() < 2 {
+        return Section {
+            markdown: format!(
+                "### T1b — {TITLE}\n\nonly one build ({}) in the CSVs; run \
+                 `scripts/build-variants.sh` for the `v3`/`v4` builds (x86-64 hosts only).\n\n",
+                builds.join(", ")
+            ),
+            latex: format!("% T1b ({TITLE}): only one build in the CSVs\n\n"),
+        };
+    }
+    let note = "One row per (config, backend, spread) at its largest staleness `c`, one column per \
+        quantity and build. The three builds are the same code compiled with different `RUSTFLAGS` \
+        (no `unsafe`, no intrinsics): `baseline` x86-64 (SSE2), `v3` x86-64-v3 (AVX2), `v4` \
+        x86-64-v4 (AVX-512).";
+    let mut markdown = String::new();
+    let mut latex = String::new();
+    if let Some(t) = &staleness {
+        let (pivot, cols) = pivot_builds(
+            t,
+            &["config", "backend", "spread"],
+            BUILD_STALENESS_METRICS,
+            &builds,
+        );
+        let cols_ref: Vec<(&str, &str)> =
+            cols.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let s = table_section("T1b", TITLE, note, "t1b", &cols_ref, &pivot);
+        markdown.push_str(&s.markdown);
+        latex.push_str(&s.latex);
+    }
+    if let Some(t) = &base {
+        let (pivot, cols) = pivot_builds(t, &["config", "backend"], BUILD_BASE_METRICS, &builds);
+        let cols_ref: Vec<(&str, &str)> =
+            cols.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let s = table_section(
+            "T1b",
+            "Build variants: Answer and Recover",
+            "",
+            "t1b-base",
+            &cols_ref,
+            &pivot,
+        );
+        markdown.push_str(&s.markdown);
+        latex.push_str(&s.latex);
+    }
+    Section { markdown, latex }
+}
+
 const F1_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
@@ -757,6 +956,7 @@ fn section_f1(source: &dyn CsvSource) -> Section {
 const F2_COLUMNS: &[(&str, &str)] = &[
     ("config", "config"),
     ("backend", "backend"),
+    ("build", "build"),
     ("spread", "spread"),
     ("c", "c"),
     ("c_over_nw", "c/(nw)"),
@@ -1111,6 +1311,7 @@ pub fn build_report(source: &dyn CsvSource, meta: &RunMeta) -> Report {
         section_n0(source),
         section_t1(source),
         section_t2(source),
+        section_builds(source),
         section_f1(source),
         section_f2(source),
         section_t3(source),
@@ -1464,6 +1665,44 @@ mod tests {
     }
 
     #[test]
+    fn builds_section_pivots_two_builds_side_by_side() {
+        let stale = "config,backend,build,spread,c,patch_ns_per_cell,rewind_full_ns_per_cell,rewind_restricted_ns_per_cell,lazy_full_ns_per_cell\n\
+            frodo-16,frodo,baseline,uniform,100,5,1,1,1\n\
+            frodo-16,frodo,baseline,uniform,1000,250,2,2,2\n\
+            frodo-16,frodo,v3,uniform,100,4,1,1,1\n\
+            frodo-16,frodo,v3,uniform,1000,111,3,3,3\n\
+            frodo-16,frodo,baseline,,,,,,\n";
+        let base = "config,backend,build,answer_median_ns,answer_gbps_logical,recover_median_ns\n\
+            frodo-16,frodo,baseline,900,25,70\n\
+            frodo-16,frodo,v3,800,28,60\n";
+        let s = section_builds(&MemorySource(&[
+            ("t1_staleness_ops", stale),
+            ("t1_lwe_ops", base),
+        ]));
+        assert!(!s.markdown.contains("error reading"), "{}", s.markdown);
+        // Largest c only (1000): baseline 250 and v3 111, never the c=100 rows.
+        assert!(s.markdown.contains("patch (ns/cell) [baseline]"));
+        assert!(
+            s.markdown.contains("| 250 |") && s.markdown.contains("| 111 |"),
+            "{}",
+            s.markdown
+        );
+        assert!(!s.markdown.contains("| 5 |"), "{}", s.markdown);
+        assert!(s.markdown.contains("Answer (ns) [v3]") && s.markdown.contains("| 800 |"));
+        // One build only: a pointer to the script, not a table.
+        let one = section_builds(&MemorySource(&[(
+            "t1_lwe_ops",
+            "config,backend,answer_median_ns\nfrodo-16,frodo,900\n",
+        )]));
+        assert!(one.markdown.contains("only one build"), "{}", one.markdown);
+        assert!(
+            section_builds(&MemorySource(&[]))
+                .markdown
+                .contains("not run")
+        );
+    }
+
+    #[test]
     fn t2_reports_not_run_when_t1_staleness_missing() {
         let section = section_t2(&MemorySource(&[]));
         assert!(section.markdown.contains("not run"));
@@ -1482,6 +1721,7 @@ mod tests {
         let meta = RunMeta {
             git_commit: "deadbeef".to_string(),
             machine: "dev-mac".to_string(),
+            build: "baseline".to_string(),
         };
         let report = build_report(&MemorySource(&[]), &meta);
         assert!(report.markdown.contains("not run"));
@@ -1497,6 +1737,7 @@ mod tests {
         let meta = RunMeta {
             git_commit: "deadbeef".to_string(),
             machine: "dev-mac".to_string(),
+            build: "baseline".to_string(),
         };
         let report = build_report(&MemorySource(&[("n0_constants", "a,b\n1\n")]), &meta);
         assert!(report.markdown.contains("error reading"));

@@ -7,7 +7,7 @@ Depends on all five protocol crates plus `segmented-cuckoo`.
 Modules: `configs` (the paper's config matrix: `frodo-16`, `frodo-18`,
 `simple-18`, `simple-20`, `frodo-16-32B`, `simple-20-32B`, `dev-frodo`,
 `dev-simple`), `cli` (`CommonArgs` + the not-yet-implemented-bench stub
-body), `csv` (`CsvSink`), `env` (`RunMeta`), `error` (`BenchError`),
+body), `csv` (`CsvSink`), `env` (`RunMeta`: `git_commit`, `machine`, and `build` from `RRPIR_BUILD_TAG`, the compiler-configuration tag of `scripts/build-variants.sh` — a label only, the code is identical across builds), `error` (`BenchError`),
 `eth_trace` (`parse_trace_comparisons`, the CANS-deployment comparison
 columns of the T6 mainnet trace), `ethdiff` (T7's `ETHDIFF1` balance-change trace: a
 validating loader (a trace file is caller input: typed `BenchError::TraceFormat`),

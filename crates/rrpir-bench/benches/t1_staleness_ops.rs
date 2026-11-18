@@ -201,7 +201,7 @@ const T1_C_GRID: &[usize] = &[100, 1_000, 10_000, 100_000, 1_000_000];
 const HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup", "tau", "k_cells",
+    "git_commit", "machine", "build", "reps", "warmup", "tau", "k_cells",
     // Phase A (empty for a Phase B row):
     "update_kind", "entries_per_op",
     "apply_batch_median_ns", "apply_batch_mean_ns", "apply_batch_min_ns",
@@ -296,6 +296,7 @@ fn common_prefix<S: LweScheme>(
         common.seed.to_string(),
         meta.git_commit.clone(),
         meta.machine.clone(),
+        meta.build.clone(),
         common.reps.to_string(),
         common.warmup.to_string(),
         tau.to_string(),

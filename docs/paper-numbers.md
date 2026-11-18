@@ -25,6 +25,8 @@ columns once the scripts exist.
 bench at a tiny config in minutes (CI-friendly, not in CI by default); `report.sh` turns the
 CSVs into Markdown + LaTeX tables (`results/report/`), including the T2 derivations.
 
+**Builds.** Every timed bench's CSV carries a shared `build` column (after `machine`), from `RRPIR_BUILD_TAG` (default `baseline`): `baseline` (x86-64, SSE2), `v3` (`-C target-cpu=x86-64-v3`, AVX2) and `v4` (`-C target-cpu=x86-64-v4`, AVX-512). The three are the same code under different `RUSTFLAGS` (no `unsafe`, no intrinsics), each built in its own target directory by `scripts/build-variants.sh`, which runs T1 (both benches) and F2 under each tag into one results directory; v3/v4 run only on x86-64 hosts whose CPU has them. The report's section T1b shows patch, Rewind, the lazy correction, Answer and Recover per build side by side.
+
 **Paper configs** (single source of truth: `scripts/lib.sh` + `rrpir_bench::configs`):
 `frodo-16` (N=2^16 × 1 KiB), `frodo-18` (N=2^18 × 1 KiB), `simple-18` (2^18 × 1 KiB,
 256 MiB), `simple-20` (2^20 × 1 KiB = 1 GiB; with `pb=8` this is exactly the paper's

@@ -125,7 +125,7 @@ struct Cli {
 const HEADER: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine", "reps", "warmup", "tau", "k_cells",
+    "git_commit", "machine", "build", "reps", "warmup", "tau", "k_cells",
     "window", "k", "phase", "pin", "target_label", "target_t",
     "finish_as_of_median_ns", "finish_as_of_mean_ns", "finish_as_of_min_ns",
     "finish_as_of_max_ns", "finish_as_of_stddev_ns",
@@ -423,6 +423,7 @@ fn run<S: LweScheme>(
                 common.seed.to_string(),
                 meta.git_commit.clone(),
                 meta.machine.clone(),
+                meta.build.clone(),
                 reps.to_string(),
                 warmup.to_string(),
                 tau.to_string(),

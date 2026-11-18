@@ -138,7 +138,7 @@ const ZIPF_CELLS: u32 = 4096;
 const PREFIX: &[&str] = &[
     "bench", "config", "backend", "num_records", "record_bits", "record_cells",
     "plaintext_bits", "lwe_dim", "rows", "cols", "records_per_row", "seed",
-    "git_commit", "machine",
+    "git_commit", "machine", "build",
     "trace", "q_max",
 ];
 
@@ -247,6 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 common.seed.to_string(),
                 meta.git_commit.clone(),
                 meta.machine.clone(),
+                meta.build.clone(),
                 trace_kind.name().to_string(),
                 q_max.to_string(),
             ];
